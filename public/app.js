@@ -723,22 +723,46 @@ function authView(mode) {
   return { el, theme: 1 };
 }
 
+function blobToBase64(blob) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onloadend = () => {
+      const res = reader.result;
+      const base64 = typeof res === 'string' ? res.split(',')[1] : '';
+      resolve(base64);
+    };
+    reader.onerror = reject;
+    reader.readAsDataURL(blob);
+  });
+}
+
 async function uploadToStorage(blobOrFile, kind, contentType) {
-  const { uploadUrl, storageKey } = await api('/files/upload-url', {
-    method: 'POST',
-    body: { kind, contentType },
-  });
-  const upRes = await fetch(uploadUrl, {
-    method: 'PUT',
-    headers: { 'Content-Type': contentType },
-    body: blobOrFile,
-  });
-  if (!upRes.ok) throw new Error('Failed to upload file to storage');
-  const comp = await api('/files/complete', {
-    method: 'POST',
-    body: { storageKey, kind, mime: contentType },
-  });
-  return comp.file;
+  try {
+    const { uploadUrl, storageKey } = await api('/files/upload-url', {
+      method: 'POST',
+      body: { kind, contentType },
+    });
+    const upRes = await fetch(uploadUrl, {
+      method: 'PUT',
+      headers: { 'Content-Type': contentType },
+      body: blobOrFile,
+    });
+    if (!upRes.ok) throw new Error('Direct S3 upload failed');
+    const comp = await api('/files/complete', {
+      method: 'POST',
+      body: { storageKey, kind, mime: contentType },
+    });
+    return comp.file;
+  } catch (err) {
+    if (err.status === 429) throw err;
+    // Seamless fallback: upload directly through server
+    const base64 = await blobToBase64(blobOrFile);
+    const comp = await api('/files/upload-direct', {
+      method: 'POST',
+      body: { kind, contentType, data: base64 },
+    });
+    return comp.file;
+  }
 }
 
 async function editView() {
@@ -1193,40 +1217,6 @@ function shrinkShot(file, maxW = 580, maxH = 360) {
       g.drawImage(img, 0, 0, w, h);
       URL.revokeObjectURL(url);
       ok(c.toDataURL('image/jpeg', .78));
-    };
-    img.onerror = no; img.src = url;
-  });
-}
-
-function shrinkToBlob(file, size) {
-  return new Promise((ok, no) => {
-    const img = new Image(), url = URL.createObjectURL(file);
-    img.onload = () => {
-      const c = document.createElement('canvas'); c.width = c.height = size;
-      const s = Math.min(img.width, img.height), g = c.getContext('2d');
-      g.drawImage(img, (img.width - s) / 2, (img.height - s) / 2, s, s, 0, 0, size, size);
-      URL.revokeObjectURL(url);
-      c.toBlob((b) => (b ? ok(b) : no(new Error('Canvas toBlob failed'))), 'image/jpeg', 0.82);
-    };
-    img.onerror = no; img.src = url;
-  });
-}
-
-function shrinkShotToBlob(file, maxW = 1200, maxH = 750) {
-  return new Promise((ok, no) => {
-    const img = new Image(), url = URL.createObjectURL(file);
-    img.onload = () => {
-      let w = img.width, h = img.height;
-      if (w > maxW || h > maxH) {
-        const ratio = Math.min(maxW / w, maxH / h);
-        w = Math.round(w * ratio);
-        h = Math.round(h * ratio);
-      }
-      const c = document.createElement('canvas'); c.width = w; c.height = h;
-      const g = c.getContext('2d');
-      g.drawImage(img, 0, 0, w, h);
-      URL.revokeObjectURL(url);
-      c.toBlob((b) => (b ? ok(b) : no(new Error('Canvas toBlob failed'))), 'image/jpeg', 0.80);
     };
     img.onerror = no; img.src = url;
   });

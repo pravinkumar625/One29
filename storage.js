@@ -81,8 +81,9 @@ async function withRetry(operation, maxRetries = 3) {
     } catch (err) {
       attempt++;
       const is503 = err?.$metadata?.httpStatusCode === 503 || /SlowDown|503/i.test(err?.message || '');
-      if (attempt < maxRetries && is503) {
-        await new Promise((resolve) => setTimeout(resolve, Math.pow(2, attempt) * 400));
+      const isNotFound = err?.name === 'NotFound' || err?.$metadata?.httpStatusCode === 404;
+      if (attempt < maxRetries && (is503 || isNotFound)) {
+        await new Promise((resolve) => setTimeout(resolve, Math.pow(2, attempt) * 200));
         continue;
       }
       throw err;
@@ -180,6 +181,18 @@ async function ensureBucketsExist() {
   return { status: 'ready', created };
 }
 
+async function uploadObject(bucket, key, buffer, contentType) {
+  const client = getS3Client();
+  if (!client) throw new Error('Object storage client is not configured');
+
+  return await withRetry(() => client.send(new PutObjectCommand({
+    Bucket: bucket,
+    Key: key,
+    Body: buffer,
+    ContentType: contentType,
+  })));
+}
+
 module.exports = {
   getS3Config,
   getS3Client,
@@ -187,6 +200,7 @@ module.exports = {
   withRetry,
   getPresignedUploadUrl,
   getPresignedDownloadUrl,
+  uploadObject,
   headObject,
   deleteObject,
   getPublicUrl,

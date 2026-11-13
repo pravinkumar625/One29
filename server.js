@@ -138,12 +138,12 @@ function send(res, code, obj) {
 }
 const fail = (status, error) => Object.assign(new Error(error), { status });
 
-function readBody(req) {
+function readBody(req, maxSize = 1.5e6) {
   return new Promise((resolve, reject) => {
     let size = 0; const chunks = [];
     req.on('data', (c) => {
       size += c.length;
-      if (size > 1.5e6) { reject(fail(413, 'That upload is too big')); req.destroy(); return; }
+      if (size > maxSize) { reject(fail(413, 'That upload is too big')); req.destroy(); return; }
       chunks.push(c);
     });
     req.on('end', () => {
@@ -189,15 +189,22 @@ async function endSession(req, res) {
   res.setHeader('Set-Cookie', `sid=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0${secure}`);
 }
 
-// very small brute-force guard: 20 auth attempts / 10 min / IP
+// Brute-force auth guard: generous 300 attempts / 10 min / IP so an entire classroom
+// of students sharing a single campus Wi-Fi / NAT IP can sign in smoothly.
 const attempts = new Map();
-function rateLimit(req) {
+function rateLimit(req, maxAllowed = 300) {
   if (process.env.NODE_ENV === 'test') return;
-  const ip = req.headers['x-forwarded-for']?.split(',')[0].trim() || req.socket.remoteAddress;
+  const ip = req.headers['x-forwarded-for']?.split(',')[0].trim() || req.socket?.remoteAddress || 'unknown';
   const now = Date.now();
   const list = (attempts.get(ip) || []).filter((t) => now - t < 600e3);
-  list.push(now); attempts.set(ip, list);
-  if (list.length > 20) throw fail(429, 'Too many tries. Wait a few minutes.');
+  list.push(now);
+  attempts.set(ip, list);
+  if (attempts.size > 1000) {
+    for (const [k, v] of attempts) {
+      if (!v.some((t) => now - t < 600e3)) attempts.delete(k);
+    }
+  }
+  if (list.length > maxAllowed) throw fail(429, 'Too many tries. Wait a few minutes.');
 }
 
 /* ---------- profile shaping / sanitising ---------- */
@@ -810,7 +817,6 @@ async function api(req, res, url) {
 
   // --- S3 File Upload Flow ---
   if (method === 'POST' && route === '/files/upload-url') {
-    rateLimit(req);
     const b = await readBody(req);
     const kind = str(b.kind, 20);
     const contentType = str(b.contentType, 50).toLowerCase();
@@ -829,10 +835,23 @@ async function api(req, res, url) {
       }
     }
 
-    // Check project image count limit (max 6)
+    // Check project image count limit (max 6), automatically cleaning up orphaned project images
     if (kind === 'project_image') {
-      const countRes = await db.query('SELECT count(*) FROM files WHERE username = $1 AND kind = $2', [me.username, 'project_image']);
-      if (parseInt(countRes.rows[0].count, 10) >= 6 && !b.replaceKey) {
+      const uRes = await db.query('SELECT projects FROM users WHERE username = $1', [me.username]);
+      const currentProjects = (uRes.rows[0]?.projects || []);
+      const activeUrls = new Set(currentProjects.map((p) => p.image).filter(Boolean));
+      const allFiles = await db.query('SELECT id, bucket, storage_key FROM files WHERE username = $1 AND kind = $2', [me.username, 'project_image']);
+      let activeCount = 0;
+      for (const f of allFiles.rows) {
+        const pubUrl = storage.getPublicUrl(f.storage_key);
+        if (activeUrls.has(pubUrl) || activeUrls.has(f.storage_key)) {
+          activeCount++;
+        } else {
+          storage.deleteObject(f.bucket, f.storage_key).catch(() => {});
+          await db.query('DELETE FROM files WHERE id = $1', [f.id]);
+        }
+      }
+      if (activeCount >= 6 && !b.replaceKey) {
         throw fail(400, 'Maximum of 6 project images reached. Please remove an existing image first.');
       }
     }
@@ -854,8 +873,107 @@ async function api(req, res, url) {
     });
   }
 
+  // Server-direct upload fallback (for networks, mobile browsers, or firewalls blocking direct S3 PUTs)
+  if (method === 'POST' && route === '/files/upload-direct') {
+    const b = await readBody(req, 5e6);
+    const kind = str(b.kind, 20);
+    const contentType = str(b.contentType, 50).toLowerCase();
+    const dataBase64 = typeof b.data === 'string' ? b.data : '';
+
+    if (!['avatar', 'resume', 'project_image'].includes(kind)) {
+      throw fail(400, 'Invalid file kind. Must be avatar, resume, or project_image');
+    }
+
+    if (kind === 'avatar' || kind === 'project_image') {
+      if (!['image/jpeg', 'image/png', 'image/webp'].includes(contentType)) {
+        throw fail(400, 'Images must be JPEG, PNG, or WebP');
+      }
+    } else if (kind === 'resume') {
+      if (contentType !== 'application/pdf') {
+        throw fail(400, 'Resumes must be PDF');
+      }
+    }
+
+    if (!dataBase64) {
+      throw fail(400, 'Missing file data');
+    }
+
+    const buffer = Buffer.from(dataBase64, 'base64');
+    const sizeBytes = buffer.length;
+
+    if (kind === 'avatar' || kind === 'project_image') {
+      if (sizeBytes > 1048576) {
+        throw fail(400, 'Image must be 1 MB or smaller');
+      }
+    } else if (kind === 'resume') {
+      if (sizeBytes > 3145728) {
+        throw fail(400, 'Resume must be 3 MB or smaller');
+      }
+    }
+
+    if (kind === 'project_image') {
+      const uRes = await db.query('SELECT projects FROM users WHERE username = $1', [me.username]);
+      const currentProjects = (uRes.rows[0]?.projects || []);
+      const activeUrls = new Set(currentProjects.map((p) => p.image).filter(Boolean));
+      const allFiles = await db.query('SELECT id, bucket, storage_key FROM files WHERE username = $1 AND kind = $2', [me.username, 'project_image']);
+      let activeCount = 0;
+      for (const f of allFiles.rows) {
+        const pubUrl = storage.getPublicUrl(f.storage_key);
+        if (activeUrls.has(pubUrl) || activeUrls.has(f.storage_key)) {
+          activeCount++;
+        } else {
+          storage.deleteObject(f.bucket, f.storage_key).catch(() => {});
+          await db.query('DELETE FROM files WHERE id = $1', [f.id]);
+        }
+      }
+      if (activeCount >= 6 && !b.replaceKey) {
+        throw fail(400, 'Maximum of 6 project images reached. Please remove an existing image first.');
+      }
+    }
+
+    const cfg = storage.getS3Config();
+    const bucket = kind === 'resume' ? cfg.bucketPrivate : cfg.bucketPublic;
+    const ext = contentType === 'application/pdf' ? 'pdf' : (contentType === 'image/jpeg' ? 'jpg' : (contentType === 'image/png' ? 'png' : 'webp'));
+    const fileId = crypto.randomUUID ? crypto.randomUUID() : crypto.randomBytes(16).toString('hex');
+    const storageKey = `users/${me.username}/${kind}/${fileId}.${ext}`;
+
+    await storage.uploadObject(bucket, storageKey, buffer, contentType);
+
+    if (kind === 'avatar' || kind === 'resume') {
+      const oldRes = await db.query('SELECT bucket, storage_key FROM files WHERE username = $1 AND kind = $2', [me.username, kind]);
+      for (const oldFile of oldRes.rows) {
+        await storage.deleteObject(oldFile.bucket, oldFile.storage_key);
+      }
+      await db.query('DELETE FROM files WHERE username = $1 AND kind = $2', [me.username, kind]);
+    } else if (kind === 'project_image' && b.replaceKey) {
+      if (b.replaceKey.startsWith(`users/${me.username}/project_image/`)) {
+        await storage.deleteObject(bucket, b.replaceKey);
+        await db.query('DELETE FROM files WHERE username = $1 AND storage_key = $2', [me.username, b.replaceKey]);
+      }
+    }
+
+    const now = Date.now();
+    await db.query(`
+      INSERT INTO files (id, username, kind, bucket, storage_key, mime, size_bytes, created)
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+    `, [fileId, me.username, kind, bucket, storageKey, contentType, sizeBytes, now]);
+
+    await db.query('UPDATE users SET updated = $1 WHERE username = $2', [now, me.username]);
+
+    const urlOut = kind === 'resume' ? null : storage.getPublicUrl(storageKey);
+    return send(res, 200, {
+      ok: true,
+      file: {
+        id: fileId,
+        kind,
+        storageKey,
+        url: urlOut,
+        sizeBytes,
+      },
+    });
+  }
+
   if (method === 'POST' && route === '/files/complete') {
-    rateLimit(req);
     const b = await readBody(req);
     const storageKey = str(b.storageKey, 500);
     const kind = str(b.kind, 20);
