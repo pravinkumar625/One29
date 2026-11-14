@@ -7,6 +7,7 @@ const crypto = require('crypto');
 
 // Zero-dependency .env & .env.local loader
 function loadEnvFile(filename) {
+  if (process.env.SKIP_ENV_LOAD === '1') return;
   try {
     const envPath = path.join(__dirname, filename);
     if (fs.existsSync(envPath)) {
@@ -15,7 +16,7 @@ function loadEnvFile(filename) {
         const trimmed = line.trim();
         if (!trimmed || trimmed.startsWith('#')) continue;
         const m = trimmed.match(/^([A-Za-z_0-9]+)\s*=\s*(.*)$/);
-        if (m && !process.env[m[1]]) {
+        if (m && !(m[1] in process.env)) {
           process.env[m[1]] = m[2].trim().replace(/^['"]|['"]$/g, '');
         }
       }
@@ -24,6 +25,19 @@ function loadEnvFile(filename) {
 }
 loadEnvFile('.env.local');
 loadEnvFile('.env');
+
+const isProduction = () => process.env.NODE_ENV === 'production';
+if (isProduction()) {
+  const missing = [];
+  if (!process.env.DATABASE_URL) missing.push('DATABASE_URL');
+  if (!process.env.S3_ENDPOINT && !process.env.NEON_STORAGE_ENDPOINT && !process.env.AWS_ENDPOINT_URL_S3) missing.push('S3_ENDPOINT');
+  if (!process.env.S3_ACCESS_KEY_ID && !process.env.AWS_ACCESS_KEY_ID) missing.push('S3_ACCESS_KEY_ID');
+  if (!process.env.S3_SECRET_ACCESS_KEY && !process.env.AWS_SECRET_ACCESS_KEY) missing.push('S3_SECRET_ACCESS_KEY');
+  if (missing.length > 0) {
+    console.error(`\n[FATAL] Missing required environment variable: ${missing.join(', ')}\n`);
+    process.exit(1);
+  }
+}
 
 const db = require('./db.js');
 const storage = require('./storage.js');
@@ -34,10 +48,12 @@ const PORT = parseInt(process.env.PORT, 10) || 3000;
 const getMaxStudents = () => parseInt(process.env.MAX_STUDENTS, 10) || 30;
 const PUBLIC = path.join(__dirname, 'public');
 const SESSION_DAYS = 30;
+const getCookieName = () => (isProduction() ? '__Host-sid' : 'sid');
 
 const GOOGLE_CLIENT_ID = process.env.GOOGLE_CLIENT_ID || '';
 const TOKENINFO_URL = process.env.TOKENINFO_URL || 'https://oauth2.googleapis.com/tokeninfo';
-const allowPasswordAuth = process.env.ALLOW_PASSWORD_LOGIN === '1' && !GOOGLE_CLIENT_ID;
+// Password auth is NEVER permitted in production, even if ALLOW_PASSWORD_LOGIN=1 is set
+const isPasswordAuthAllowed = () => !isProduction() && process.env.ALLOW_PASSWORD_LOGIN === '1' && !GOOGLE_CLIENT_ID;
 
 const PRE_MADE_EMAILS = [
   'thrishank.kumar.s.129@kalvium.community',
@@ -138,6 +154,15 @@ function send(res, code, obj) {
 }
 const fail = (status, error) => Object.assign(new Error(error), { status });
 
+function hasPrototypePollution(val) {
+  if (!val || typeof val !== 'object') return false;
+  for (const k of Object.keys(val)) {
+    if (k === '__proto__' || k === 'constructor' || k === 'prototype') return true;
+    if (typeof val[k] === 'object' && hasPrototypePollution(val[k])) return true;
+  }
+  return false;
+}
+
 function readBody(req, maxSize = 1.5e6) {
   return new Promise((resolve, reject) => {
     let size = 0; const chunks = [];
@@ -147,14 +172,23 @@ function readBody(req, maxSize = 1.5e6) {
       chunks.push(c);
     });
     req.on('end', () => {
-      try { resolve(chunks.length ? JSON.parse(Buffer.concat(chunks).toString()) : {}); }
-      catch { reject(fail(400, 'Bad request')); }
+      try {
+        if (!chunks.length) return resolve({});
+        const parsed = JSON.parse(Buffer.concat(chunks).toString());
+        if (hasPrototypePollution(parsed)) {
+          return reject(fail(400, 'Bad request: prototype pollution attempt rejected'));
+        }
+        resolve(parsed);
+      } catch {
+        reject(fail(400, 'Bad request'));
+      }
     });
   });
 }
 
 async function currentUser(req) {
-  const m = /(?:^|;\s*)sid=([a-f0-9]{64})/.exec(req.headers.cookie || '');
+  const cookieHeader = req.headers.cookie || '';
+  const m = /(?:^|;\s*)(?:__Host-sid|sid)=([a-f0-9]{64})/.exec(cookieHeader);
   if (!m) return null;
   const tokenHash = sha(m[1]);
   const res = await db.query(`
@@ -175,36 +209,221 @@ async function startSession(res, username) {
     INSERT INTO sessions (token_hash, username, expires_at)
     VALUES ($1, $2, $3)
   `, [tokenHash, username, expiresAt]);
-  const secure = process.env.NODE_ENV === 'production' ? '; Secure' : '';
-  res.setHeader('Set-Cookie', `sid=${token}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${SESSION_DAYS * 86400}${secure}`);
+
+  // Cap at 5 active sessions per user (delete oldest)
+  try {
+    const allSessions = await db.query(
+      'SELECT token_hash FROM sessions WHERE username = $1 ORDER BY expires_at DESC',
+      [username]
+    );
+    if (allSessions.rows.length > 5) {
+      const toDelete = allSessions.rows.slice(5).map((r) => r.token_hash);
+      for (const th of toDelete) {
+        await db.query('DELETE FROM sessions WHERE token_hash = $1', [th]);
+      }
+    }
+  } catch (err) {}
+
+  const secure = isProduction() ? '; Secure' : '';
+  res.setHeader('Set-Cookie', `${getCookieName()}=${token}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${SESSION_DAYS * 86400}${secure}`);
 }
 
 async function endSession(req, res) {
-  const m = /(?:^|;\s*)sid=([a-f0-9]{64})/.exec(req.headers.cookie || '');
+  const cookieHeader = req.headers.cookie || '';
+  const m = /(?:^|;\s*)(?:__Host-sid|sid)=([a-f0-9]{64})/.exec(cookieHeader);
   if (m) {
     const tokenHash = sha(m[1]);
     await db.query('DELETE FROM sessions WHERE token_hash = $1', [tokenHash]);
   }
-  const secure = process.env.NODE_ENV === 'production' ? '; Secure' : '';
-  res.setHeader('Set-Cookie', `sid=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0${secure}`);
+  const secure = isProduction() ? '; Secure' : '';
+  res.setHeader('Set-Cookie', `${getCookieName()}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0${secure}`);
 }
 
-// Brute-force auth guard: generous 300 attempts / 10 min / IP so an entire classroom
-// of students sharing a single campus Wi-Fi / NAT IP can sign in smoothly.
-const attempts = new Map();
-function rateLimit(req, maxAllowed = 300) {
+async function logSecurityEvent(eventType, { username = null, ip = 'unknown', details = {} } = {}) {
+  try {
+    const ipHash = sha(ip + (process.env.IP_SALT || 'salt_29_class')).slice(0, 32);
+    await db.query(`
+      INSERT INTO security_events (event_type, username, ip_hash, details, created)
+      VALUES ($1, $2, $3, $4, $5)
+    `, [eventType, username, ipHash, JSON.stringify(details), Date.now()]);
+  } catch (err) {}
+}
+
+function getClientIp(req) {
+  const xff = req.headers['x-forwarded-for'];
+  if (xff) {
+    return xff.split(',')[0].trim();
+  }
+  return req.socket?.remoteAddress || '127.0.0.1';
+}
+
+const rateLimiters = {
+  global: new Map(),
+  auth: new Map(),
+  upload: new Map(),
+  search: new Map(),
+};
+
+function checkRateLimit(req, bucket = 'global', maxAllowed = 500, windowMs = 600e3) {
   if (process.env.NODE_ENV === 'test') return;
-  const ip = req.headers['x-forwarded-for']?.split(',')[0].trim() || req.socket?.remoteAddress || 'unknown';
+  const ip = getClientIp(req);
   const now = Date.now();
-  const list = (attempts.get(ip) || []).filter((t) => now - t < 600e3);
+  const map = rateLimiters[bucket] || rateLimiters.global;
+  const list = (map.get(ip) || []).filter((t) => now - t < windowMs);
   list.push(now);
-  attempts.set(ip, list);
-  if (attempts.size > 1000) {
-    for (const [k, v] of attempts) {
-      if (!v.some((t) => now - t < 600e3)) attempts.delete(k);
+  map.set(ip, list);
+  if (map.size > 1000) {
+    for (const [k, v] of map) {
+      if (!v.some((t) => now - t < windowMs)) map.delete(k);
     }
   }
-  if (list.length > maxAllowed) throw fail(429, 'Too many tries. Wait a few minutes.');
+  if (list.length > maxAllowed) {
+    logSecurityEvent('rate_limit_exceeded', { ip, details: { bucket, count: list.length } });
+    throw fail(429, 'Too many requests. Please wait a moment.');
+  }
+}
+
+function rateLimit(req, maxAllowed = 300) {
+  return checkRateLimit(req, 'auth', maxAllowed, 600e3);
+}
+
+function verifyCsrf(req) {
+  if (req.method === 'GET' || req.method === 'HEAD' || req.method === 'OPTIONS') return;
+
+  // 1. Must carry X-Req header
+  if (!req.headers['x-req']) {
+    throw fail(403, 'Blocked: missing custom request header');
+  }
+
+  // 2. Origin / Referer validation
+  const origin = req.headers['origin'];
+  const referer = req.headers['referer'];
+  const sourceUrl = origin || referer;
+
+  if (sourceUrl) {
+    try {
+      const parsedSource = new URL(sourceUrl);
+      const expectedHost = req.headers['x-forwarded-host'] || req.headers.host;
+      
+      const isLocalhost = parsedSource.hostname === 'localhost' || parsedSource.hostname === '127.0.0.1';
+      const isTargetLocal = expectedHost?.includes('localhost') || expectedHost?.includes('127.0.0.1');
+
+      if (isLocalhost && isTargetLocal) {
+        return;
+      }
+
+      if (process.env.PUBLIC_SITE_URL) {
+        const publicOrigin = new URL(process.env.PUBLIC_SITE_URL).origin;
+        if (parsedSource.origin === publicOrigin) return;
+      }
+
+      if (expectedHost && parsedSource.host === expectedHost) {
+        return;
+      }
+
+      throw fail(403, 'Blocked: Cross-origin request prohibited');
+    } catch (err) {
+      if (err.status) throw err;
+      throw fail(403, 'Blocked: Invalid Origin or Referer');
+    }
+  } else {
+    if (isProduction()) {
+      throw fail(403, 'Blocked: missing Origin or Referer header');
+    }
+  }
+}
+
+function detectMagicBytes(buf) {
+  if (!buf || buf.length < 4) return null;
+  // JPEG: FF D8 FF
+  if (buf[0] === 0xFF && buf[1] === 0xD8 && buf[2] === 0xFF) return 'image/jpeg';
+  // PNG: 89 50 4E 47 0D 0A 1A 0A
+  if (buf.length >= 8 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4E && buf[3] === 0x47 &&
+      buf[4] === 0x0D && buf[5] === 0x0A && buf[6] === 0x1A && buf[7] === 0x0A) return 'image/png';
+  // WebP: RIFF....WEBP (52 49 46 46 .... 57 45 42 50)
+  if (buf.length >= 12 && buf[0] === 0x52 && buf[1] === 0x49 && buf[2] === 0x46 && buf[3] === 0x46 &&
+      buf[8] === 0x57 && buf[9] === 0x45 && buf[10] === 0x42 && buf[11] === 0x50) return 'image/webp';
+  // PDF: %PDF (25 50 44 46)
+  if (buf[0] === 0x25 && buf[1] === 0x50 && buf[2] === 0x44 && buf[3] === 0x46) return 'application/pdf';
+  return null;
+}
+
+async function checkUserStorageQuota(username, kind, newSizeBytes, replaceKey = null) {
+  const filesRes = await db.query('SELECT id, kind, storage_key, size_bytes FROM files WHERE username = $1', [username]);
+  const files = filesRes.rows;
+
+  let totalSize = newSizeBytes;
+  let totalCount = 1;
+
+  for (const f of files) {
+    if ((kind === 'avatar' && f.kind === 'avatar') ||
+        (kind === 'resume' && f.kind === 'resume') ||
+        (replaceKey && f.storage_key === replaceKey)) {
+      continue;
+    }
+    totalSize += parseInt(f.size_bytes, 10) || 0;
+    totalCount += 1;
+  }
+
+  if (totalCount > 8) {
+    throw fail(400, 'Maximum storage file limit reached (max 8 files per student)');
+  }
+  if (totalSize > 10485760) { // 10 MB
+    throw fail(400, 'Total storage quota exceeded (max 10 MB per student)');
+  }
+}
+
+function getCspHeader() {
+  const s3Cfg = storage.getS3Config();
+  let s3Origin = '';
+  if (s3Cfg.endpoint) {
+    try { s3Origin = new URL(s3Cfg.endpoint).origin; } catch {}
+  }
+  let publicBaseOrigin = '';
+  if (s3Cfg.publicBaseUrl) {
+    try { publicBaseOrigin = new URL(s3Cfg.publicBaseUrl).origin; } catch {}
+  }
+
+  const connectSources = [
+    "'self'",
+    'https://accounts.google.com/gsi/',
+    'wss:',
+    s3Origin,
+    publicBaseOrigin,
+  ].filter(Boolean).join(' ');
+
+  const imgSources = [
+    "'self'",
+    'data:',
+    'blob:',
+    s3Origin,
+    publicBaseOrigin,
+  ].filter(Boolean).join(' ');
+
+  return [
+    "default-src 'self'",
+    "script-src 'self' https://accounts.google.com/gsi/client",
+    "style-src 'self' https://fonts.googleapis.com https://accounts.google.com/gsi/style 'unsafe-inline'",
+    "font-src 'self' https://fonts.gstatic.com",
+    "frame-src https://accounts.google.com/gsi/",
+    `connect-src ${connectSources}`,
+    `img-src ${imgSources}`,
+    "frame-ancestors 'none'",
+    "base-uri 'self'",
+    "form-action 'self'",
+  ].join('; ');
+}
+
+function setSecurityHeaders(res) {
+  res.setHeader('Content-Security-Policy', getCspHeader());
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'DENY');
+  res.setHeader('Referrer-Policy', 'same-origin');
+  res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=(), payment=()');
+  res.setHeader('Cross-Origin-Opener-Policy', 'same-origin-allow-popups');
+  if (isProduction()) {
+    res.setHeader('Strict-Transport-Security', 'max-age=15552000; includeSubDomains');
+  }
 }
 
 /* ---------- profile shaping / sanitising ---------- */
@@ -366,16 +585,53 @@ async function api(req, res, url) {
   await dbReady;
   const route = url.pathname.slice(4); // strip /api
   const method = req.method;
+
+  // CSRF protection: X-Req header and Origin/Referer verification on state-changing methods
+  verifyCsrf(req);
+
+  // Global API rate limiting
+  checkRateLimit(req, 'global', 600, 600e3);
+
   const me = await currentUser(req);
 
-  if (method !== 'GET' && !req.headers['x-req']) throw fail(403, 'Blocked');
+  // Healthz check
+  if (method === 'GET' && (route === '/healthz' || route === 'healthz')) {
+    return send(res, 200, { ok: true, time: Date.now() });
+  }
+
+  // Dev-only login helper
+  if (method === 'POST' && route === '/dev/login') {
+    const ip = getClientIp(req);
+    const isLocal = ip === '127.0.0.1' || ip === '::1' || ip === '::ffff:127.0.0.1';
+    if (isProduction() || process.env.ALLOW_DEV_LOGIN !== '1' || !isLocal) {
+      throw fail(404, 'Not found');
+    }
+    const target = str(url.searchParams.get('as'), 30).toLowerCase();
+    if (!target) throw fail(400, 'Missing as parameter');
+    const existing = await db.query('SELECT username, name FROM users WHERE username = $1', [target]);
+    let username = target;
+    let name = target;
+    if (existing.rows.length === 0) {
+      const now = Date.now();
+      await db.query(`
+        INSERT INTO users (username, name, email, sub, tagline, role, bio, skills, links, projects, theme, resume_public, created, updated)
+        VALUES ($1, $2, $3, NULL, '', '', '', '[]'::jsonb, '{}'::jsonb, '[]'::jsonb, 0, false, $4, $5)
+        ON CONFLICT (username) DO NOTHING
+      `, [target, nameFromEmail(target + '@kalvium.community'), target + '@kalvium.community', now, now]);
+    } else {
+      name = existing.rows[0].name;
+    }
+    await startSession(res, username);
+    await logSecurityEvent('auth_success', { username, ip, details: { method: 'dev' } });
+    return send(res, 200, { me: { username, name } });
+  }
 
   if (method === 'GET' && route === '/me') {
     return send(res, 200, {
       me: me ? { username: me.username, name: me.name } : null,
       max: getMaxStudents(),
       googleClientId: GOOGLE_CLIENT_ID || null,
-      allowPasswordLogin: allowPasswordAuth,
+      allowPasswordLogin: isPasswordAuthAllowed(),
     });
   }
 
@@ -394,7 +650,9 @@ async function api(req, res, url) {
     let filteredCount = totalCount;
 
     if (q) {
-      const term = `%${q.toLowerCase()}%`;
+      checkRateLimit(req, 'search', 60, 60e3);
+      const cleanQ = q.slice(0, 50);
+      const term = `%${cleanQ.toLowerCase().replace(/[%_\\]/g, '\\$&')}%`;
       const filterCountRes = await db.query(`
         SELECT count(*) FROM users
         WHERE LOWER(name) LIKE $1 OR LOWER(role) LIKE $1 OR LOWER(skills::text) LIKE $1
@@ -682,11 +940,12 @@ async function api(req, res, url) {
     });
 
     await startSession(res, user.username);
+    await logSecurityEvent('auth_success', { username: user.username, ip: getClientIp(req), details: { email: gUser.email, method: 'google' } });
     return send(res, 200, { me: { username: user.username, name: user.name } });
   }
 
   if (method === 'POST' && route === '/signup') {
-    if (!allowPasswordAuth) throw fail(403, 'Password registration is disabled');
+    if (!isPasswordAuthAllowed()) throw fail(403, 'Password registration is disabled');
     rateLimit(req);
     const b = await readBody(req);
     const username = str(b.username, 20).toLowerCase();
@@ -724,14 +983,18 @@ async function api(req, res, url) {
   }
 
   if (method === 'POST' && route === '/login') {
-    if (!allowPasswordAuth) throw fail(403, 'Password login is disabled');
+    if (!isPasswordAuthAllowed()) throw fail(403, 'Password login is disabled');
     rateLimit(req);
     const b = await readBody(req);
     const uRes = await db.query('SELECT * FROM users WHERE username = $1', [str(b.username, 20).toLowerCase()]);
     const u = uRes.rows[0];
     const ok = u ? checkPassword(String(b.password || ''), u) : (hashPassword('x'), false);
-    if (!ok) throw fail(401, 'Wrong user ID or password');
+    if (!ok) {
+      await logSecurityEvent('auth_failed', { username: str(b.username, 20).toLowerCase(), ip: getClientIp(req), details: { method: 'password' } });
+      throw fail(401, 'Wrong user ID or password');
+    }
     await startSession(res, u.username);
+    await logSecurityEvent('auth_success', { username: u.username, ip: getClientIp(req), details: { method: 'password' } });
     return send(res, 200, { me: { username: u.username, name: u.name } });
   }
 
@@ -809,14 +1072,15 @@ async function api(req, res, url) {
 
     // Cascade delete user row (cascades sessions & files)
     await db.query('DELETE FROM users WHERE username = $1', [me.username]);
+    await logSecurityEvent('account_deleted', { username: me.username, ip: getClientIp(req) });
 
-    const secure = process.env.NODE_ENV === 'production' ? '; Secure' : '';
-    res.setHeader('Set-Cookie', `sid=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0${secure}`);
+    await endSession(req, res);
     return send(res, 200, { ok: true });
   }
 
   // --- S3 File Upload Flow ---
   if (method === 'POST' && route === '/files/upload-url') {
+    checkRateLimit(req, 'upload', 20, 300e3);
     const b = await readBody(req);
     const kind = str(b.kind, 20);
     const contentType = str(b.contentType, 50).toLowerCase();
@@ -875,6 +1139,7 @@ async function api(req, res, url) {
 
   // Server-direct upload fallback (for networks, mobile browsers, or firewalls blocking direct S3 PUTs)
   if (method === 'POST' && route === '/files/upload-direct') {
+    checkRateLimit(req, 'upload', 20, 300e3);
     const b = await readBody(req, 5e6);
     const kind = str(b.kind, 20);
     const contentType = str(b.contentType, 50).toLowerCase();
@@ -910,6 +1175,21 @@ async function api(req, res, url) {
         throw fail(400, 'Resume must be 3 MB or smaller');
       }
     }
+
+    // Verify magic bytes
+    const detectedType = detectMagicBytes(buffer);
+    if (kind === 'avatar' || kind === 'project_image') {
+      if (!detectedType || !['image/jpeg', 'image/png', 'image/webp'].includes(detectedType)) {
+        throw fail(400, 'Invalid file content: images must be genuine JPEG, PNG, or WebP files');
+      }
+    } else if (kind === 'resume') {
+      if (detectedType !== 'application/pdf') {
+        throw fail(400, 'Invalid file content: resumes must be genuine PDF files');
+      }
+    }
+
+    // Verify storage quota
+    await checkUserStorageQuota(me.username, kind, sizeBytes, b.replaceKey);
 
     if (kind === 'project_image') {
       const uRes = await db.query('SELECT projects FROM users WHERE username = $1', [me.username]);
@@ -974,6 +1254,7 @@ async function api(req, res, url) {
   }
 
   if (method === 'POST' && route === '/files/complete') {
+    checkRateLimit(req, 'upload', 20, 300e3);
     const b = await readBody(req);
     const storageKey = str(b.storageKey, 500);
     const kind = str(b.kind, 20);
@@ -1013,6 +1294,36 @@ async function api(req, res, url) {
         await storage.deleteObject(bucket, storageKey);
         throw fail(400, 'Resume must be 3 MB or smaller');
       }
+    }
+
+    // Re-read header bytes to verify magic bytes
+    let headerBuf = Buffer.alloc(0);
+    try {
+      headerBuf = await storage.getObjectHeaderBytes(bucket, storageKey, 64);
+    } catch (err) {
+      await storage.deleteObject(bucket, storageKey);
+      throw fail(400, 'Could not inspect file header in storage');
+    }
+
+    const detectedType = detectMagicBytes(headerBuf);
+    if (kind === 'avatar' || kind === 'project_image') {
+      if (!detectedType || !['image/jpeg', 'image/png', 'image/webp'].includes(detectedType)) {
+        await storage.deleteObject(bucket, storageKey);
+        throw fail(400, 'Invalid file content: images must be genuine JPEG, PNG, or WebP files');
+      }
+    } else if (kind === 'resume') {
+      if (detectedType !== 'application/pdf') {
+        await storage.deleteObject(bucket, storageKey);
+        throw fail(400, 'Invalid file content: resumes must be genuine PDF files');
+      }
+    }
+
+    // Enforce storage quotas
+    try {
+      await checkUserStorageQuota(me.username, kind, sizeBytes, b.replaceKey);
+    } catch (err) {
+      await storage.deleteObject(bucket, storageKey);
+      throw err;
     }
 
     // Replacing single-item files (1 avatar, 1 resume)
@@ -1081,18 +1392,49 @@ const MIME = {
 function serveStatic(req, res, url) {
   let p = decodeURIComponent(url.pathname);
   if (p === '/') p = '/index.html';
+
+  const segments = p.split(/[/\\]/).filter(Boolean);
+  // Block any segment starting with '.' (e.g. /.env, /.git, /foo/.hidden)
+  if (segments.some((s) => s.startsWith('.'))) {
+    res.writeHead(403);
+    return res.end();
+  }
+
   const file = path.normalize(path.join(PUBLIC, p));
-  if (!file.startsWith(PUBLIC + path.sep)) { res.writeHead(403); return res.end(); }
-  fs.readFile(file, (err, buf) => {
-    if (err) { res.writeHead(404, { 'Content-Type': 'text/plain' }); return res.end('Not found'); }
-    res.writeHead(200, { 'Content-Type': MIME[path.extname(file)] || 'application/octet-stream', 'Cache-Control': 'no-cache' });
-    res.end(buf);
+
+  // Traversal boundary enforcement
+  if (!file.startsWith(PUBLIC + path.sep)) {
+    res.writeHead(403);
+    return res.end();
+  }
+
+  // Block source maps in production
+  if (isProduction() && file.endsWith('.map')) {
+    res.writeHead(404, { 'Content-Type': 'text/plain' });
+    return res.end('Not found');
+  }
+
+  fs.stat(file, (err, stats) => {
+    if (err || !stats.isFile()) {
+      res.writeHead(404, { 'Content-Type': 'text/plain' });
+      return res.end('Not found');
+    }
+    fs.readFile(file, (readErr, buf) => {
+      if (readErr) {
+        res.writeHead(404, { 'Content-Type': 'text/plain' });
+        return res.end('Not found');
+      }
+      res.writeHead(200, {
+        'Content-Type': MIME[path.extname(file)] || 'application/octet-stream',
+        'Cache-Control': 'no-cache',
+      });
+      res.end(buf);
+    });
   });
 }
 
 const server = http.createServer(async (req, res) => {
-  res.setHeader('X-Content-Type-Options', 'nosniff');
-  res.setHeader('Referrer-Policy', 'same-origin');
+  setSecurityHeaders(res);
   const url = new URL(req.url, 'http://x');
   try {
     if (url.pathname.startsWith('/api/')) await api(req, res, url);
@@ -1100,7 +1442,7 @@ const server = http.createServer(async (req, res) => {
     else { res.writeHead(405); res.end(); }
   } catch (e) {
     if (!e.status) {
-      console.error('[error]', req.method, url.pathname, ':', e.stack || e.message || e);
+      console.error('[error]', req.method, url.pathname, ':', e.message || 'Internal error');
     }
     if (!res.headersSent) send(res, e.status || 500, { error: e.status ? e.message : 'Server error' });
   }

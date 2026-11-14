@@ -317,7 +317,8 @@ describe('Phase 1–3 Security, Scale & Storage Tests', () => {
     });
 
     it('supports direct server upload fallback for resilient uploads', async () => {
-      const imgData = Buffer.from('fake-image-bytes').toString('base64');
+      const validJpeg = Buffer.concat([Buffer.from([0xFF, 0xD8, 0xFF, 0xE0]), Buffer.from('fake-image-bytes')]);
+      const imgData = validJpeg.toString('base64');
       const res = await request(server, '/api/files/upload-direct', {
         method: 'POST',
         cookie: aliceCookie,

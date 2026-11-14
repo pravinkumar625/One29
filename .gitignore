@@ -9,4 +9,5 @@ data/
 Thumbs.db
 .agents/
 .neon
+backups/
 

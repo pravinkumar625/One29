@@ -12,6 +12,7 @@ const {
 const { getSignedUrl } = require('@aws-sdk/s3-request-presigner');
 
 function loadEnvFile(filename) {
+  if (process.env.SKIP_ENV_LOAD === '1') return;
   try {
     const envPath = path.join(__dirname, filename);
     if (fs.existsSync(envPath)) {
@@ -20,7 +21,7 @@ function loadEnvFile(filename) {
         const trimmed = line.trim();
         if (!trimmed || trimmed.startsWith('#')) continue;
         const m = /^([^=]+)=(.*)$/.exec(trimmed);
-        if (m && !process.env[m[1]]) {
+        if (m && !(m[1] in process.env)) {
           process.env[m[1]] = m[2].trim().replace(/^['"]|['"]$/g, '');
         }
       }
@@ -124,6 +125,37 @@ async function getPresignedDownloadUrl(bucket, key, expiresIn = 300) {
   return await getSignedUrl(client, command, { expiresIn });
 }
 
+async function getObjectHeaderBytes(bucket, key, numBytes = 64) {
+  const client = getS3Client();
+  if (!client) throw new Error('Object storage client is not configured');
+
+  if (customClient && typeof customClient.getObjectHeaderBytes === 'function') {
+    return customClient.getObjectHeaderBytes(bucket, key, numBytes);
+  }
+
+  const command = new GetObjectCommand({
+    Bucket: bucket,
+    Key: key,
+    Range: `bytes=0-${numBytes - 1}`,
+  });
+
+  const res = await withRetry(() => client.send(command));
+  if (Buffer.isBuffer(res.Body)) {
+    return res.Body.slice(0, numBytes);
+  }
+  if (typeof res.Body?.transformToByteArray === 'function') {
+    const bytes = await res.Body.transformToByteArray();
+    return Buffer.from(bytes).slice(0, numBytes);
+  }
+  const chunks = [];
+  if (res.Body && typeof res.Body[Symbol.asyncIterator] === 'function') {
+    for await (const chunk of res.Body) {
+      chunks.push(chunk);
+    }
+  }
+  return Buffer.concat(chunks).slice(0, numBytes);
+}
+
 async function headObject(bucket, key) {
   const client = getS3Client();
   if (!client) throw new Error('Object storage client is not configured');
@@ -200,6 +232,7 @@ module.exports = {
   withRetry,
   getPresignedUploadUrl,
   getPresignedDownloadUrl,
+  getObjectHeaderBytes,
   uploadObject,
   headObject,
   deleteObject,
