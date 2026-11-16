@@ -76,9 +76,9 @@ main{position:relative;z-index:2;min-height:100vh}
 .idcard .bars{margin-top:auto;height:clamp(20px,2.6vw,34px);border-radius:3px;background:repeating-linear-gradient(90deg,#0b0b0b 0 2px,transparent 2px 4px,#0b0b0b 4px 5px,transparent 5px 9px,#0b0b0b 9px 12px,transparent 12px 14px);opacity:.9}
 
 /* marquee */
-.marquee{position:relative;z-index:3;border-block:1.8px solid var(--fg);overflow:hidden;padding:14px 0;background:var(--bg);transform:skewY(-1.5deg);margin:30px 0 70px}
-.marquee .track{display:flex;width:max-content;animation:marq 150s linear infinite}
-.marquee:hover .track{animation-play-state:paused}
+.marquee{position:relative;z-index:3;border-block:1.8px solid var(--fg);overflow:hidden;padding:14px 0;background:var(--bg);transform:skewY(-1.5deg);margin:30px 0 70px;cursor:pointer}
+.marquee .track{display:flex;width:max-content;animation:marq 360s linear infinite}
+.marquee:hover .track,.marquee.paused .track{animation-play-state:paused}
 .marquee span{font-family:var(--display);font-weight:900;font-size:clamp(1.6rem,4vw,3.4rem);text-transform:uppercase;letter-spacing:-.03em;white-space:nowrap;padding-right:.5em}
 .marquee span em{font-style:normal;font-family:var(--script);font-weight:400;text-transform:none;margin-right:.5em;opacity:.9}
 @keyframes marq{to{transform:translateX(-50%)}}
