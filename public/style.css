@@ -77,7 +77,8 @@ main{position:relative;z-index:2;min-height:100vh}
 
 /* marquee */
 .marquee{position:relative;z-index:3;border-block:1.8px solid var(--fg);overflow:hidden;padding:14px 0;background:var(--bg);transform:skewY(-1.5deg);margin:30px 0 70px}
-.marquee .track{display:flex;width:max-content;animation:marq 38s linear infinite}
+.marquee .track{display:flex;width:max-content;animation:marq 150s linear infinite}
+.marquee:hover .track{animation-play-state:paused}
 .marquee span{font-family:var(--display);font-weight:900;font-size:clamp(1.6rem,4vw,3.4rem);text-transform:uppercase;letter-spacing:-.03em;white-space:nowrap;padding-right:.5em}
 .marquee span em{font-style:normal;font-family:var(--script);font-weight:400;text-transform:none;margin-right:.5em;opacity:.9}
 @keyframes marq{to{transform:translateX(-50%)}}

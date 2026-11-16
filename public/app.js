@@ -145,7 +145,7 @@ function loop(t) {
   }
   const mega = $('.mega'); if (mega && !reduce) mega.style.transform = `translateY(${Math.min(scrollY * .18, 140)}px)`;
   const tr = $('.marquee .track');
-  if (tr) { const a = tr.getAnimations?.()[0]; if (a) a.playbackRate = 1 + Math.min(Math.abs(vy) * .35, 9); const m = tr.parentElement; m.style.transform = `skewY(${(-1.5 + Math.max(-4, Math.min(4, vy * .08))).toFixed(2)}deg)`; }
+  if (tr) { const a = tr.getAnimations?.()[0]; if (a) a.playbackRate = 1 + Math.min(Math.abs(vy) * .02, 0.25); const m = tr.parentElement; m.style.transform = `skewY(${(-1.5 + Math.max(-4, Math.min(4, vy * .08))).toFixed(2)}deg)`; }
   requestAnimationFrame(loop);
 }
 
@@ -188,7 +188,7 @@ function homeView() {
       if (!screenB.isConnected) return clearInterval(iv);
       k = (k + 1) % students.length; screenB.textContent = students[k].name;
       screenB.classList.remove('glitch'); void screenB.offsetWidth; screenB.classList.add('glitch');
-    }, 1800);
+    }, 3200);
   }
   const hero = h('header', { class: 'hero' },
     h('h1', { class: 'mega', 'aria-label': CLASS_NAME }, l1, h('span', { class: 'l2' }, h('span', { class: 'script' }, 'of'), l2t)),
@@ -204,6 +204,9 @@ function homeView() {
   const names = marqueeList.length ? marqueeList.map((s) => s.name) : ['Be the first'];
   const unit = names.flatMap((n) => [h('span', {}, n), h('span', {}, h('em', {}, '✦'))]);
   const track = h('div', { class: 'track' }, ...unit, ...unit.map((n) => n.cloneNode(true)), ...unit.map((n) => n.cloneNode(true)), ...unit.map((n) => n.cloneNode(true)));
+  // Calm, readable reading speed (~5 seconds per student name) and pause-on-hover
+  const duration = Math.max(50, (marqueeList.length || 1) * 5);
+  track.style.animationDuration = duration + 's';
   const marquee = h('div', { class: 'marquee', 'aria-hidden': 'true' }, track);
 
   const grid = h('div', { class: 'grid' });
