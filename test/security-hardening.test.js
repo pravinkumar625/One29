@@ -538,6 +538,12 @@ describe('Comprehensive Security Hardening Tests', () => {
       const pubResumeTry = await request(server, `/api/files/public/${upResume.data.file.storageKey}`);
       assert.strictEqual(pubResumeTry.status, 403);
 
+      // Owner can stream uploaded PDF directly via /api/resume/:username without S3 redirect
+      const ownResumeStream = await request(server, '/api/resume/alice', { cookie: mediaCookie });
+      assert.strictEqual(ownResumeStream.status, 200);
+      assert.strictEqual(ownResumeStream.headers['content-type'], 'application/pdf');
+      assert.ok(ownResumeStream.rawBuf.equals(pdfBytes));
+
       // Attempt traversal
       const travTry = await request(server, '/api/files/public/users/alice/avatar/../../secret.txt');
       assert.strictEqual(travTry.status, 403);

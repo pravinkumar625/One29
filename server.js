@@ -960,10 +960,10 @@ async function api(req, res, url) {
     return res.end(pdfBuffer);
   }
 
-  // GET /api/resume/:username — presigned download redirect
+  // GET /api/resume/:username — stream uploaded resume PDF directly (or JSON presigned URL when ?json=1)
   if (method === 'GET' && (m = /^\/resume\/([a-z0-9_]{3,20})$/.exec(route))) {
     const targetUsername = m[1];
-    const uRes = await db.query('SELECT username, resume_public FROM users WHERE username = $1', [targetUsername]);
+    const uRes = await db.query('SELECT username, name, resume_public FROM users WHERE username = $1', [targetUsername]);
     if (uRes.rows.length === 0) throw fail(404, 'No such student');
     const targetUser = uRes.rows[0];
 
@@ -983,14 +983,35 @@ async function api(req, res, url) {
 
     if (fRes.rows.length === 0) throw fail(404, 'No resume found for this student');
 
-    const downloadUrl = await storage.getPresignedDownloadUrl(fRes.rows[0].bucket, fRes.rows[0].storage_key, 300);
-
     if (url.searchParams.get('json') === '1' || req.headers.accept?.includes('application/json')) {
+      const downloadUrl = await storage.getPresignedDownloadUrl(fRes.rows[0].bucket, fRes.rows[0].storage_key, 300);
       return send(res, 200, { url: downloadUrl });
     }
 
-    res.writeHead(302, { 'Location': downloadUrl, 'Cache-Control': 'no-store' });
-    return res.end();
+    const cfg = storage.getS3Config();
+    const bucket = fRes.rows[0].bucket || cfg.bucketPrivate;
+    let obj;
+    try {
+      obj = await storage.getObject(bucket, fRes.rows[0].storage_key);
+    } catch (err) {
+      if (err.name === 'NoSuchKey' || err.name === 'NotFound' || err.$metadata?.httpStatusCode === 404) {
+        throw fail(404, 'No resume found for this student');
+      }
+      throw err;
+    }
+
+    const safeName = (targetUser.name || targetUsername).replace(/[^a-zA-Z0-9_-]/g, '_');
+    const isDownload = url.searchParams.get('download') === '1';
+    const disposition = isDownload ? `attachment; filename="${safeName}-Uploaded-Resume.pdf"` : `inline; filename="${safeName}-Uploaded-Resume.pdf"`;
+
+    res.writeHead(200, {
+      'Content-Type': 'application/pdf',
+      'Content-Disposition': disposition,
+      'Cache-Control': 'no-store',
+      'Content-Length': obj.buffer.length,
+      'X-Content-Type-Options': 'nosniff',
+    });
+    return res.end(obj.buffer);
   }
 
   // POST /api/google

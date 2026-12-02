@@ -771,11 +771,19 @@ async function uploadToStorage(blobOrFile, kind, contentType) {
       method: 'POST',
       body: { kind, contentType },
     });
-    const upRes = await fetch(uploadUrl, {
-      method: 'PUT',
-      headers: { 'Content-Type': contentType },
-      body: blobOrFile,
-    });
+    const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timer = ctrl ? setTimeout(() => ctrl.abort(), 4000) : null;
+    let upRes;
+    try {
+      upRes = await fetch(uploadUrl, {
+        method: 'PUT',
+        headers: { 'Content-Type': contentType },
+        body: blobOrFile,
+        signal: ctrl?.signal,
+      });
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
     if (!upRes.ok) throw new Error('Direct S3 upload failed');
     const comp = await api('/files/complete', {
       method: 'POST',
