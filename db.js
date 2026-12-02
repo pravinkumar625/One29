@@ -3,6 +3,7 @@ const path = require('path');
 const { Pool } = require('pg');
 
 function loadEnvFile(filename) {
+  if (process.env.SKIP_ENV_LOAD === '1') return;
   try {
     const envPath = path.join(__dirname, filename);
     if (fs.existsSync(envPath)) {
@@ -11,7 +12,7 @@ function loadEnvFile(filename) {
         const trimmed = line.trim();
         if (!trimmed || trimmed.startsWith('#')) continue;
         const m = /^([^=]+)=(.*)$/.exec(trimmed);
-        if (m && !process.env[m[1]]) {
+        if (m && !(m[1] in process.env)) {
           process.env[m[1]] = m[2].trim().replace(/^['"]|['"]$/g, '');
         }
       }
@@ -26,8 +27,10 @@ let activePool = null;
 function getPool() {
   if (activePool) return activePool;
 
-  // In automated test runs, always use isolated in-memory pg-mem unless explicitly overridden
-  if (process.env.NODE_ENV === 'test' || process.env.TEST_PG_MEM === '1' || process.env.TOKENINFO_URL) {
+  const isProd = process.env.NODE_ENV === 'production';
+
+  // In automated test runs, always use isolated in-memory pg-mem unless in production
+  if (!isProd && (process.env.NODE_ENV === 'test' || process.env.TEST_PG_MEM === '1' || process.env.TOKENINFO_URL)) {
     try {
       const { newDb, DataType } = require('pg-mem');
       const mem = newDb();
@@ -155,6 +158,7 @@ function startSessionCleanup(intervalMs = 300000) {
   cleanupTimer = setInterval(async () => {
     try {
       await query('DELETE FROM sessions WHERE expires_at < NOW()');
+      await query('DELETE FROM security_events WHERE created < $1', [Date.now() - 30 * 864e5]);
     } catch (err) {
       // Quietly ignore transient errors during cleanup
     }

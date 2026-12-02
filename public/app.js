@@ -145,7 +145,10 @@ function loop(t) {
   }
   const mega = $('.mega'); if (mega && !reduce) mega.style.transform = `translateY(${Math.min(scrollY * .18, 140)}px)`;
   const tr = $('.marquee .track');
-  if (tr) { const a = tr.getAnimations?.()[0]; if (a) a.playbackRate = 1 + Math.min(Math.abs(vy) * .35, 9); const m = tr.parentElement; m.style.transform = `skewY(${(-1.5 + Math.max(-4, Math.min(4, vy * .08))).toFixed(2)}deg)`; }
+  if (tr) {
+    const m = tr.parentElement;
+    if (m) m.style.transform = `skewY(${(-1.5 + Math.max(-2, Math.min(2, vy * .04))).toFixed(2)}deg)`;
+  }
   requestAnimationFrame(loop);
 }
 
@@ -164,7 +167,37 @@ const io = new IntersectionObserver((es) => es.forEach((e) => { if (e.isIntersec
 const observe = (root) => $$('.rv', root).forEach((el) => io.observe(el));
 
 /* ---------- views ---------- */
-const avatarUrl = (s) => `/api/avatar/${s.username}?v=${s.v}`;
+const avatarUrl = (s) => `/api/avatar/${encodeURIComponent(s.username)}?v=${encodeURIComponent(s.v || 0)}&m=2`;
+
+function makeAvatarNode(s, { isProfile = false, alt = '', lazy = false, src = null } = {}) {
+  const letter = ((s.name || '?')[0] || '?').toUpperCase();
+  const makeFallback = () => isProfile
+    ? h('div', { class: 'p-avatar ph', 'aria-hidden': 'true' }, letter)
+    : h('div', { class: 'initial' }, letter);
+  if (!src && !s.hasAvatar) return makeFallback();
+  const img = h('img', {
+    class: isProfile ? 'p-avatar' : 'blobimg',
+    src: src || avatarUrl(s),
+    alt,
+    loading: lazy ? 'lazy' : null,
+    onerror: () => img.replaceWith(makeFallback()),
+  });
+  return img;
+}
+
+function makeStudentTile(s, i, { lazy = false } = {}) {
+  const tile = h('a', { class: 'tile rv in', href: `#/u/${s.username}`, style: `--d:${(i % 6) * 70}ms`, 'aria-label': s.name },
+    h('div', { class: 'top' }, h('span', {}, pad(s.n || (i + 1))), h('span', {}, s.role || 'Student')),
+    h('div', { class: 'face' }, makeAvatarNode(s, { isProfile: false, alt: '', lazy })),
+    h('div', {}, h('h3', {}, s.name), h('p', {}, s.tagline || ' ')),
+    h('span', { class: 'peek' }, 'VIEW ↗'));
+  tile.addEventListener('pointermove', (e) => {
+    const r = tile.getBoundingClientRect();
+    tile.style.setProperty('--px', (e.clientX - r.left + 14) + 'px');
+    tile.style.setProperty('--py', (e.clientY - r.top + 14) + 'px');
+  });
+  return tile;
+}
 
 function homeView() {
   const joined = count, open = Math.max(0, MAX - joined);
@@ -188,7 +221,7 @@ function homeView() {
       if (!screenB.isConnected) return clearInterval(iv);
       k = (k + 1) % students.length; screenB.textContent = students[k].name;
       screenB.classList.remove('glitch'); void screenB.offsetWidth; screenB.classList.add('glitch');
-    }, 1800);
+    }, 4500);
   }
   const hero = h('header', { class: 'hero' },
     h('h1', { class: 'mega', 'aria-label': CLASS_NAME }, l1, h('span', { class: 'l2' }, h('span', { class: 'script' }, 'of'), l2t)),
@@ -204,7 +237,27 @@ function homeView() {
   const names = marqueeList.length ? marqueeList.map((s) => s.name) : ['Be the first'];
   const unit = names.flatMap((n) => [h('span', {}, n), h('span', {}, h('em', {}, '✦'))]);
   const track = h('div', { class: 'track' }, ...unit, ...unit.map((n) => n.cloneNode(true)), ...unit.map((n) => n.cloneNode(true)), ...unit.map((n) => n.cloneNode(true)));
-  const marquee = h('div', { class: 'marquee', 'aria-hidden': 'true' }, track);
+  // Ultra-calm, comfortable reading speed (~12 seconds per student name)
+  const duration = Math.max(120, (marqueeList.length || 1) * 12);
+  track.style.animationDuration = duration + 's';
+  const marquee = h('div', { class: 'marquee', 'aria-hidden': 'true', title: 'Hover or click to pause/play' }, track);
+  marquee.addEventListener('mouseenter', () => {
+    const a = track.getAnimations?.()[0];
+    if (a) a.pause();
+    marquee.classList.add('paused');
+  });
+  marquee.addEventListener('mouseleave', () => {
+    const a = track.getAnimations?.()[0];
+    if (a) a.play();
+    marquee.classList.remove('paused');
+  });
+  marquee.addEventListener('click', () => {
+    const a = track.getAnimations?.()[0];
+    if (a) {
+      if (a.playState === 'paused') { a.play(); marquee.classList.remove('paused'); }
+      else { a.pause(); marquee.classList.add('paused'); }
+    }
+  });
 
   const grid = h('div', { class: 'grid' });
   let crew;
@@ -212,19 +265,7 @@ function homeView() {
   if (MAX <= 60) {
     // Mode 1: Small class (<= 60 students) - ORIGINAL GRID LOOK
     // Every joined student first, then one separate numbered "open spot" tile for each remaining spot (joined+1 to MAX)
-    const tiles = students.map((s, i) => {
-      const tile = h('a', { class: 'tile rv in', href: `#/u/${s.username}`, style: `--d:${(i % 6) * 70}ms`, 'aria-label': s.name },
-        h('div', { class: 'top' }, h('span', {}, pad(s.n || (i + 1))), h('span', {}, s.role || 'Student')),
-        h('div', { class: 'face' }, s.hasAvatar ? h('img', { class: 'blobimg', src: avatarUrl(s), alt: '', loading: 'lazy' }) : h('div', { class: 'initial' }, (s.name || '?')[0].toUpperCase())),
-        h('div', {}, h('h3', {}, s.name), h('p', {}, s.tagline || ' ')),
-        h('span', { class: 'peek' }, 'VIEW ↗'));
-      tile.addEventListener('pointermove', (e) => {
-        const r = tile.getBoundingClientRect();
-        tile.style.setProperty('--px', (e.clientX - r.left + 14) + 'px');
-        tile.style.setProperty('--py', (e.clientY - r.top + 14) + 'px');
-      });
-      return tile;
-    });
+    const tiles = students.map((s, i) => makeStudentTile(s, i, { lazy: false }));
 
     for (let i = joined; i < MAX; i++) {
       tiles.push(h('a', { class: 'tile open rv in', href: me ? '#/me' : '#/signup', style: `--d:${(i % 6) * 70}ms`, 'aria-label': 'Open spot' },
@@ -249,19 +290,7 @@ function homeView() {
     let currentQ = '';
 
     const renderTiles = (list, isFiltered = false) => {
-      const tiles = list.map((s, i) => {
-        const tile = h('a', { class: 'tile rv in', href: `#/u/${s.username}`, style: `--d:${(i % 6) * 70}ms`, 'aria-label': s.name },
-          h('div', { class: 'top' }, h('span', {}, pad(s.n || (i + 1))), h('span', {}, s.role || 'Student')),
-          h('div', { class: 'face' }, s.hasAvatar ? h('img', { class: 'blobimg', src: avatarUrl(s), alt: '', loading: 'lazy' }) : h('div', { class: 'initial' }, (s.name || '?')[0].toUpperCase())),
-          h('div', {}, h('h3', {}, s.name), h('p', {}, s.tagline || ' ')),
-          h('span', { class: 'peek' }, 'VIEW ↗'));
-        tile.addEventListener('pointermove', (e) => {
-          const r = tile.getBoundingClientRect();
-          tile.style.setProperty('--px', (e.clientX - r.left + 14) + 'px');
-          tile.style.setProperty('--py', (e.clientY - r.top + 14) + 'px');
-        });
-        return tile;
-      });
+      const tiles = list.map((s, i) => makeStudentTile(s, i, { lazy: true }));
 
       if (!isFiltered && open > 0) {
         tiles.push(h('a', { class: 'tile open rv in', href: me ? '#/me' : '#/signup', 'aria-label': `${open} spots left` },
@@ -389,7 +418,7 @@ async function profileView(username) {
   catch { return notFound(); }
   const s = data.student, own = me && me.username === s.username;
   const name = split(h('h1', { class: 'p-name' }), s.name, 100);
-  const avatar = s.hasAvatar ? h('img', { class: 'p-avatar', src: avatarUrl(s), alt: s.name }) : h('div', { class: 'p-avatar ph', 'aria-hidden': 'true' }, s.name[0].toUpperCase());
+  const avatar = makeAvatarNode(s, { isProfile: true, alt: s.name });
   const L = s.links, linkDefs = [['GitHub', L.github], ['LinkedIn', L.linkedin], ['Instagram', L.instagram], ['Website', L.website]].filter((x) => x[1]);
   const links = linkDefs.map(([t, u]) => h('a', { class: 'btn ghost mag', href: safeUrl(u), target: '_blank', rel: 'noopener noreferrer' }, h('span', {}, t), h('span', {}, '↗')));
   if (L.email) links.push(h('a', { class: 'btn mag', href: 'mailto:' + L.email }, h('span', {}, 'Say hi'), h('span', {}, '✉')));
@@ -723,22 +752,54 @@ function authView(mode) {
   return { el, theme: 1 };
 }
 
+function blobToBase64(blob) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onloadend = () => {
+      const res = reader.result;
+      const base64 = typeof res === 'string' ? res.split(',')[1] : '';
+      resolve(base64);
+    };
+    reader.onerror = reject;
+    reader.readAsDataURL(blob);
+  });
+}
+
 async function uploadToStorage(blobOrFile, kind, contentType) {
-  const { uploadUrl, storageKey } = await api('/files/upload-url', {
-    method: 'POST',
-    body: { kind, contentType },
-  });
-  const upRes = await fetch(uploadUrl, {
-    method: 'PUT',
-    headers: { 'Content-Type': contentType },
-    body: blobOrFile,
-  });
-  if (!upRes.ok) throw new Error('Failed to upload file to storage');
-  const comp = await api('/files/complete', {
-    method: 'POST',
-    body: { storageKey, kind, mime: contentType },
-  });
-  return comp.file;
+  try {
+    const { uploadUrl, storageKey } = await api('/files/upload-url', {
+      method: 'POST',
+      body: { kind, contentType },
+    });
+    const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timer = ctrl ? setTimeout(() => ctrl.abort(), 4000) : null;
+    let upRes;
+    try {
+      upRes = await fetch(uploadUrl, {
+        method: 'PUT',
+        headers: { 'Content-Type': contentType },
+        body: blobOrFile,
+        signal: ctrl?.signal,
+      });
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+    if (!upRes.ok) throw new Error('Direct S3 upload failed');
+    const comp = await api('/files/complete', {
+      method: 'POST',
+      body: { storageKey, kind, mime: contentType },
+    });
+    return comp.file;
+  } catch (err) {
+    if (err.status === 429) throw err;
+    // Seamless fallback: upload directly through server
+    const base64 = await blobToBase64(blobOrFile);
+    const comp = await api('/files/upload-direct', {
+      method: 'POST',
+      body: { kind, contentType, data: base64 },
+    });
+    return comp.file;
+  }
 }
 
 async function editView() {
@@ -819,7 +880,7 @@ async function editView() {
   const file = h('input', { type: 'file', accept: 'image/*', hidden: true });
   const renderAvatar = () => {
     prev.replaceChildren(
-      (st.avatar || p.hasAvatar) ? h('img', { class: 'p-avatar', src: st.avatar || avatarUrl(p), alt: '' }) : h('div', { class: 'p-avatar ph' }, (st.name || '?')[0].toUpperCase()),
+      (st.avatar || p.hasAvatar) ? makeAvatarNode({ ...p, name: st.name }, { isProfile: true, alt: '', src: st.avatar || avatarUrl(p) }) : h('div', { class: 'p-avatar ph' }, (st.name || '?')[0].toUpperCase()),
       h('div', { class: 'links', style: 'margin:0' },
         h('button', { class: 'btn ghost', type: 'button', onclick: () => file.click() }, h('span', {}, 'Upload photo')),
         (st.avatar || p.hasAvatar) && h('button', { class: 'btn ghost', type: 'button', onclick: async () => {
@@ -1193,40 +1254,6 @@ function shrinkShot(file, maxW = 580, maxH = 360) {
       g.drawImage(img, 0, 0, w, h);
       URL.revokeObjectURL(url);
       ok(c.toDataURL('image/jpeg', .78));
-    };
-    img.onerror = no; img.src = url;
-  });
-}
-
-function shrinkToBlob(file, size) {
-  return new Promise((ok, no) => {
-    const img = new Image(), url = URL.createObjectURL(file);
-    img.onload = () => {
-      const c = document.createElement('canvas'); c.width = c.height = size;
-      const s = Math.min(img.width, img.height), g = c.getContext('2d');
-      g.drawImage(img, (img.width - s) / 2, (img.height - s) / 2, s, s, 0, 0, size, size);
-      URL.revokeObjectURL(url);
-      c.toBlob((b) => (b ? ok(b) : no(new Error('Canvas toBlob failed'))), 'image/jpeg', 0.82);
-    };
-    img.onerror = no; img.src = url;
-  });
-}
-
-function shrinkShotToBlob(file, maxW = 1200, maxH = 750) {
-  return new Promise((ok, no) => {
-    const img = new Image(), url = URL.createObjectURL(file);
-    img.onload = () => {
-      let w = img.width, h = img.height;
-      if (w > maxW || h > maxH) {
-        const ratio = Math.min(maxW / w, maxH / h);
-        w = Math.round(w * ratio);
-        h = Math.round(h * ratio);
-      }
-      const c = document.createElement('canvas'); c.width = w; c.height = h;
-      const g = c.getContext('2d');
-      g.drawImage(img, 0, 0, w, h);
-      URL.revokeObjectURL(url);
-      c.toBlob((b) => (b ? ok(b) : no(new Error('Canvas toBlob failed'))), 'image/jpeg', 0.80);
     };
     img.onerror = no; img.src = url;
   });

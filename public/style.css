@@ -76,8 +76,9 @@ main{position:relative;z-index:2;min-height:100vh}
 .idcard .bars{margin-top:auto;height:clamp(20px,2.6vw,34px);border-radius:3px;background:repeating-linear-gradient(90deg,#0b0b0b 0 2px,transparent 2px 4px,#0b0b0b 4px 5px,transparent 5px 9px,#0b0b0b 9px 12px,transparent 12px 14px);opacity:.9}
 
 /* marquee */
-.marquee{position:relative;z-index:3;border-block:1.8px solid var(--fg);overflow:hidden;padding:14px 0;background:var(--bg);transform:skewY(-1.5deg);margin:30px 0 70px}
-.marquee .track{display:flex;width:max-content;animation:marq 38s linear infinite}
+.marquee{position:relative;z-index:3;border-block:1.8px solid var(--fg);overflow:hidden;padding:14px 0;background:var(--bg);transform:skewY(-1.5deg);margin:30px 0 70px;cursor:pointer}
+.marquee .track{display:flex;width:max-content;animation:marq 360s linear infinite}
+.marquee:hover .track,.marquee.paused .track{animation-play-state:paused}
 .marquee span{font-family:var(--display);font-weight:900;font-size:clamp(1.6rem,4vw,3.4rem);text-transform:uppercase;letter-spacing:-.03em;white-space:nowrap;padding-right:.5em}
 .marquee span em{font-style:normal;font-family:var(--script);font-weight:400;text-transform:none;margin-right:.5em;opacity:.9}
 @keyframes marq{to{transform:translateX(-50%)}}
@@ -96,7 +97,7 @@ main{position:relative;z-index:2;min-height:100vh}
 .tile .top{display:flex;justify-content:space-between;font-size:11px;font-weight:700;letter-spacing:.1em;text-transform:uppercase}
 .tile .top span:last-child{text-align:right;max-width:70%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .tile .face{flex:1;display:grid;place-items:center;min-height:0;padding:10px 0}
-.blobimg{width:min(64%,170px);aspect-ratio:1;object-fit:cover;background:var(--fg);animation:morph 9s ease-in-out infinite;transition:transform .6s var(--ease)}
+.blobimg{width:min(64%,170px);aspect-ratio:1;object-fit:cover;background:rgba(11,11,11,.08);animation:morph 9s ease-in-out infinite;transition:transform .6s var(--ease)}
 .tile:hover .blobimg{transform:scale(1.14) rotate(-6deg)}
 @keyframes morph{0%,100%{border-radius:58% 42% 55% 45%/48% 58% 42% 52%}33%{border-radius:42% 58% 38% 62%/58% 42% 58% 42%}66%{border-radius:52% 48% 62% 38%/42% 55% 45% 58%}}
 .initial{font-family:var(--display);font-weight:900;font-size:clamp(5rem,10vw,8rem);line-height:1;color:transparent;-webkit-text-stroke:2px var(--fg);transition:transform .6s var(--ease),color .45s,-webkit-text-stroke-color .45s}

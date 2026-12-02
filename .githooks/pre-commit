@@ -1,0 +1,48 @@
+#!/usr/bin/env node
+// Zero-dependency pre-commit hook to prevent committing secrets or .env files
+const { execSync } = require('child_process');
+
+try {
+  const stagedFiles = execSync('git diff --cached --name-only', { encoding: 'utf8' })
+    .split('\n')
+    .map((f) => f.trim())
+    .filter(Boolean);
+
+  for (const file of stagedFiles) {
+    if (/(^|[/\\])\.env(\..+)?$/.test(file) && !file.endsWith('.env.example')) {
+      console.error(`\x1b[31m[PRE-COMMIT BLOCKED]\x1b[0m Attempting to commit environment file: ${file}`);
+      console.error('Environment files must never be committed. Please unstage this file.');
+      process.exit(1);
+    }
+
+    const fileDiff = execSync(`git diff --cached -- "${file}"`, { encoding: 'utf8' });
+    const isDoc = file.endsWith('.md') || file === '.env.example';
+
+    const secretPatterns = [
+      {
+        name: 'Postgres connection string with password',
+        regex: isDoc
+          ? /postgres(?:ql)?:\/\/(?!user:pass|username:password|<user>|<username>)[^:]+:[^@\s]+@[^\s]+/i
+          : /postgres(?:ql)?:\/\/[^:]+:[^@\s]+@[^\s]+/i,
+      },
+      { name: 'AWS Access Key ID', regex: /(?:A3T[A-Z0-9]|AKIA|AGPA|AIDA|AROA|AIPA|ANPA|ANVA|ASIA)[A-Z0-9]{16}/ },
+      { name: 'AWS Secret Key', regex: /(?:aws_secret_access_key|s3_secret_access_key)\s*=\s*['"][a-zA-Z0-9/+=]{40}['"]/i },
+      { name: 'OpenAI Secret Key', regex: /sk-[a-zA-Z0-9]{20,}/ },
+      { name: 'GitHub Personal Access Token', regex: /gh[pousr]_[a-zA-Z0-9]{36,}/ },
+    ];
+
+    for (const { name, regex } of secretPatterns) {
+      if (regex.test(fileDiff)) {
+        console.error(`\x1b[31m[PRE-COMMIT BLOCKED]\x1b[0m File "${file}" appears to contain a secret: ${name}`);
+        console.error('Please remove secret credentials before committing.');
+        process.exit(1);
+      }
+    }
+  }
+
+  process.exit(0);
+} catch (err) {
+  if (err.status) process.exit(err.status);
+  console.error('[pre-commit hook error]', err.message);
+  process.exit(0);
+}

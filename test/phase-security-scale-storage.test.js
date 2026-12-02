@@ -315,6 +315,19 @@ describe('Phase 1–3 Security, Scale & Storage Tests', () => {
       // Must be deleted from S3
       assert.strictEqual(mockS3.store.has(`public-media:${key}`), false);
     });
+
+    it('supports direct server upload fallback for resilient uploads', async () => {
+      const validJpeg = Buffer.concat([Buffer.from([0xFF, 0xD8, 0xFF, 0xE0]), Buffer.from('fake-image-bytes')]);
+      const imgData = validJpeg.toString('base64');
+      const res = await request(server, '/api/files/upload-direct', {
+        method: 'POST',
+        cookie: aliceCookie,
+        body: { kind: 'avatar', contentType: 'image/jpeg', data: imgData },
+      });
+      assert.strictEqual(res.status, 200);
+      assert.strictEqual(res.data.ok, true);
+      assert.ok(res.data.file.storageKey.startsWith('users/alice/avatar/'));
+    });
   });
 
   describe('Scale & Pagination', () => {
