@@ -79,15 +79,18 @@ function request(server, pathStr, options = {}) {
       method: options.method || 'GET',
       headers: reqHeaders,
     }, (res) => {
-      let data = '';
-      res.on('data', (c) => (data += c));
+      const chunks = [];
+      res.on('data', (c) => chunks.push(c));
       res.on('end', () => {
+        const rawBuf = Buffer.concat(chunks);
+        const data = rawBuf.toString('utf8');
         let json = null;
         try { json = JSON.parse(data); } catch {}
         resolve({
           status: res.statusCode,
           headers: res.headers,
           data: json !== null ? json : data,
+          rawBuf,
         });
       });
     });
@@ -467,6 +470,89 @@ describe('Comprehensive Security Hardening Tests', () => {
       assert.strictEqual(res.data.me.username, 'pravin_kumar');
       assert.ok(res.headers['content-security-policy']);
       assert.ok(res.headers['set-cookie']?.[0].includes('HttpOnly'));
+    });
+  });
+
+  describe('12. Avatar & Public Image Proxy Serving', () => {
+    let mediaCookie;
+    before(async () => {
+      const loginRes = await request(server, '/api/google', {
+        method: 'POST',
+        body: { credential: 'dev:alice.s.129@kalvium.community' },
+      });
+      mediaCookie = loginRes.headers['set-cookie'][0].split(';')[0];
+    });
+
+    it('serves avatar bytes directly on /api/avatar/:username with ETag, 304, and no cross-origin redirect', async () => {
+      const pngBytes = Buffer.from([
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
+        0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+        0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+        0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53,
+        0xDE,
+      ]);
+      const up = await request(server, '/api/files/upload-direct', {
+        method: 'POST',
+        cookie: mediaCookie,
+        body: { kind: 'avatar', contentType: 'image/png', data: pngBytes.toString('base64') },
+      });
+      assert.strictEqual(up.status, 200);
+
+      const getRes = await request(server, '/api/avatar/alice');
+      assert.strictEqual(getRes.status, 200);
+      assert.strictEqual(getRes.headers['content-type'], 'image/png');
+      assert.strictEqual(getRes.headers['x-content-type-options'], 'nosniff');
+      assert.ok(getRes.headers['etag']);
+      assert.ok(getRes.headers['cache-control'].includes('max-age=86400'));
+      assert.ok(getRes.rawBuf.equals(pngBytes));
+
+      const notMod = await request(server, '/api/avatar/alice', {
+        headers: { 'If-None-Match': getRes.headers['etag'] },
+      });
+      assert.strictEqual(notMod.status, 304);
+    });
+
+    it('serves project images via /api/files/public and blocks private resumes and traversal', async () => {
+      const jpegBytes = Buffer.concat([Buffer.from([0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10]), Buffer.from('JFIF')]);
+      const upProj = await request(server, '/api/files/upload-direct', {
+        method: 'POST',
+        cookie: mediaCookie,
+        body: { kind: 'project_image', contentType: 'image/jpeg', data: jpegBytes.toString('base64') },
+      });
+      assert.strictEqual(upProj.status, 200);
+      assert.ok(upProj.data.file.url.startsWith('/api/files/public/users/alice/project_image/'));
+
+      const projRes = await request(server, upProj.data.file.url);
+      assert.strictEqual(projRes.status, 200);
+      assert.strictEqual(projRes.headers['content-type'], 'image/jpeg');
+      assert.ok(projRes.rawBuf.equals(jpegBytes));
+
+      // Attempt to read a resume via /api/files/public must be forbidden
+      const pdfBytes = Buffer.from('%PDF-1.4\n%test');
+      const upResume = await request(server, '/api/files/upload-direct', {
+        method: 'POST',
+        cookie: mediaCookie,
+        body: { kind: 'resume', contentType: 'application/pdf', data: pdfBytes.toString('base64') },
+      });
+      assert.strictEqual(upResume.status, 200);
+      const pubResumeTry = await request(server, `/api/files/public/${upResume.data.file.storageKey}`);
+      assert.strictEqual(pubResumeTry.status, 403);
+
+      // Attempt traversal
+      const travTry = await request(server, '/api/files/public/users/alice/avatar/../../secret.txt');
+      assert.strictEqual(travTry.status, 403);
+    });
+
+    it('deletes user avatar cleanly when prefix key users/<me>/avatar/ is passed and returns 404 thereafter', async () => {
+      const delRes = await request(server, '/api/files', {
+        method: 'DELETE',
+        cookie: mediaCookie,
+        body: { storageKey: 'users/alice/avatar/' },
+      });
+      assert.strictEqual(delRes.status, 200);
+
+      const getAfter = await request(server, '/api/avatar/alice');
+      assert.strictEqual(getAfter.status, 404);
     });
   });
 });

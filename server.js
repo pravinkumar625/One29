@@ -373,6 +373,90 @@ async function checkUserStorageQuota(username, kind, newSizeBytes, replaceKey = 
   }
 }
 
+const SAFE_IMAGE_MIMES = new Set(['image/jpeg', 'image/png', 'image/webp']);
+const PUBLIC_STORAGE_KEY_RE = /^users\/[a-z0-9_]{3,20}\/(?:avatar|project_image)\/[a-zA-Z0-9._-]+$/;
+
+/** Proxy a verified public image (avatar or project screenshot) directly from S3 with ETag caching. */
+async function servePublicImageFromStorage(req, res, fileRow) {
+  const cfg = storage.getS3Config();
+  const bucket = fileRow.bucket || cfg.bucketPublic;
+  let obj;
+  try {
+    obj = await storage.getObject(bucket, fileRow.storage_key);
+  } catch (err) {
+    if (err.name === 'NoSuchKey' || err.name === 'NotFound' || err.$metadata?.httpStatusCode === 404) {
+      res.writeHead(404);
+      return res.end();
+    }
+    throw err;
+  }
+
+  const detected = detectMagicBytes(obj.buffer);
+  const mimeCandidate = (detected || fileRow.mime || obj.contentType || 'image/jpeg').split(';')[0].trim().toLowerCase();
+  const contentType = SAFE_IMAGE_MIMES.has(mimeCandidate) ? mimeCandidate : 'image/jpeg';
+  const etag = obj.etag || `"${sha(fileRow.storage_key + ':' + obj.buffer.length).slice(0, 24)}"`;
+
+  const ifNoneMatch = req.headers['if-none-match'];
+  if (ifNoneMatch && ifNoneMatch === etag) {
+    res.writeHead(304, {
+      'ETag': etag,
+      'Cache-Control': 'public, max-age=86400',
+    });
+    return res.end();
+  }
+
+  res.writeHead(200, {
+    'Content-Type': contentType,
+    'Content-Length': obj.buffer.length,
+    'Cache-Control': 'public, max-age=86400',
+    'ETag': etag,
+    'X-Content-Type-Options': 'nosniff',
+  });
+  return res.end(obj.buffer);
+}
+
+/** Rewrite legacy direct S3 public-media URLs onto the same-origin proxy route so private buckets & CSP never break images. */
+function rewriteProjectImageUrl(urlStr) {
+  if (typeof urlStr !== 'string' || !urlStr) return '';
+  if (urlStr.startsWith('/api/files/public/')) return urlStr;
+  const s3Cfg = storage.getS3Config();
+  const candidates = [
+    s3Cfg.publicBaseUrl ? s3Cfg.publicBaseUrl.replace(/\/$/, '') + '/' : '',
+    s3Cfg.endpoint ? `${s3Cfg.endpoint.replace(/\/$/, '')}/${s3Cfg.bucketPublic}/` : '',
+  ].filter(Boolean);
+  for (const prefix of candidates) {
+    if (urlStr.startsWith(prefix)) {
+      const relKey = urlStr.slice(prefix.length);
+      if (PUBLIC_STORAGE_KEY_RE.test(relKey)) {
+        return `/api/files/public/${relKey}`;
+      }
+    }
+  }
+  return urlStr;
+}
+
+/** Clean up orphaned project images and enforce the max-6 active project image cap. */
+async function pruneAndCheckProjectImages(username, replaceKey) {
+  const uRes = await db.query('SELECT projects FROM users WHERE username = $1', [username]);
+  const currentProjects = parseJsonField(uRes.rows[0]?.projects, []);
+  const activeUrls = new Set(currentProjects.map((p) => p.image).filter(Boolean));
+  const allFiles = await db.query('SELECT id, bucket, storage_key FROM files WHERE username = $1 AND kind = $2', [username, 'project_image']);
+  let activeCount = 0;
+  for (const f of allFiles.rows) {
+    const pubUrl = storage.getPublicUrl(f.storage_key);
+    const proxyUrl = `/api/files/public/${f.storage_key}`;
+    if (activeUrls.has(pubUrl) || activeUrls.has(proxyUrl) || activeUrls.has(f.storage_key)) {
+      activeCount++;
+    } else {
+      storage.deleteObject(f.bucket, f.storage_key).catch(() => {});
+      await db.query('DELETE FROM files WHERE id = $1', [f.id]);
+    }
+  }
+  if (activeCount >= 6 && !replaceKey) {
+    throw fail(400, 'Maximum of 6 project images reached. Please remove an existing image first.');
+  }
+}
+
 function getCspHeader() {
   const s3Cfg = storage.getS3Config();
   let s3Origin = '';
@@ -498,6 +582,9 @@ function parseJsonField(val, fallback) {
 }
 
 function publicProfile(u, n, hasAvatar = false, hasResume = false, isOwner = false) {
+  const projects = parseJsonField(u.projects, []).map((p) => (
+    p && p.image ? { ...p, image: rewriteProjectImageUrl(p.image) } : p
+  ));
   const prof = {
     n,
     username: u.username,
@@ -508,7 +595,7 @@ function publicProfile(u, n, hasAvatar = false, hasResume = false, isOwner = fal
     location: u.location || '',
     skills: parseJsonField(u.skills, []),
     links: parseJsonField(u.links, {}),
-    projects: parseJsonField(u.projects, []),
+    projects,
     education: parseJsonField(u.education, []),
     experience: parseJsonField(u.experience, []),
     achievements: parseJsonField(u.achievements, []),
@@ -589,15 +676,52 @@ async function api(req, res, url) {
   // CSRF protection: X-Req header and Origin/Referer verification on state-changing methods
   verifyCsrf(req);
 
-  // Global API rate limiting
-  checkRateLimit(req, 'global', 600, 600e3);
-
-  const me = await currentUser(req);
-
   // Healthz check
   if (method === 'GET' && (route === '/healthz' || route === 'healthz')) {
     return send(res, 200, { ok: true, time: Date.now() });
   }
+
+  let m;
+  // GET /api/avatar/:username — serve student avatar directly via authenticated S3 read
+  if (method === 'GET' && (m = /^\/avatar\/([a-z0-9_]{3,20})$/.exec(route))) {
+    checkRateLimit(req, 'media', 2000, 600e3);
+    const targetUsername = m[1];
+    const fRes = await db.query(`
+      SELECT bucket, storage_key, mime FROM files
+      WHERE username = $1 AND kind = 'avatar'
+      LIMIT 1
+    `, [targetUsername]);
+
+    if (fRes.rows.length === 0) {
+      res.writeHead(404);
+      return res.end();
+    }
+    return await servePublicImageFromStorage(req, res, fRes.rows[0]);
+  }
+
+  // GET /api/files/public/<key> — serve public project images & avatars (never private resumes)
+  if (method === 'GET' && route.startsWith('/files/public/')) {
+    checkRateLimit(req, 'media', 2000, 600e3);
+    const storageKey = decodeURIComponent(route.slice('/files/public/'.length));
+    if (!PUBLIC_STORAGE_KEY_RE.test(storageKey) || storageKey.includes('..')) {
+      throw fail(403, 'Forbidden');
+    }
+    const fRes = await db.query(`
+      SELECT bucket, storage_key, mime FROM files
+      WHERE storage_key = $1 AND kind IN ('avatar', 'project_image')
+      LIMIT 1
+    `, [storageKey]);
+    if (fRes.rows.length === 0) {
+      res.writeHead(404);
+      return res.end();
+    }
+    return await servePublicImageFromStorage(req, res, fRes.rows[0]);
+  }
+
+  // Global API rate limiting
+  checkRateLimit(req, 'global', 1200, 600e3);
+
+  const me = await currentUser(req);
 
   // Dev-only login helper
   if (method === 'POST' && route === '/dev/login') {
@@ -704,7 +828,6 @@ async function api(req, res, url) {
     });
   }
 
-  let m;
   // GET /api/students/:username
   if (method === 'GET' && (m = /^\/students\/([a-z0-9_]{3,20})$/.exec(route))) {
     const targetUsername = m[1];
@@ -736,28 +859,6 @@ async function api(req, res, url) {
       next,
       nextName,
     });
-  }
-
-  // GET /api/avatar/:username — redirect to file URL
-  if (method === 'GET' && (m = /^\/avatar\/([a-z0-9_]{3,20})$/.exec(route))) {
-    const targetUsername = m[1];
-    const fRes = await db.query(`
-      SELECT storage_key FROM files
-      WHERE username = $1 AND kind = 'avatar'
-      LIMIT 1
-    `, [targetUsername]);
-
-    if (fRes.rows.length === 0) {
-      res.writeHead(404);
-      return res.end();
-    }
-
-    const publicUrl = storage.getPublicUrl(fRes.rows[0].storage_key);
-    res.writeHead(302, {
-      'Location': publicUrl,
-      'Cache-Control': 'public, max-age=3600',
-    });
-    return res.end();
   }
 
   // GET /api/resume/auto — current user's auto-generated resume PDF
@@ -1101,23 +1202,7 @@ async function api(req, res, url) {
 
     // Check project image count limit (max 6), automatically cleaning up orphaned project images
     if (kind === 'project_image') {
-      const uRes = await db.query('SELECT projects FROM users WHERE username = $1', [me.username]);
-      const currentProjects = (uRes.rows[0]?.projects || []);
-      const activeUrls = new Set(currentProjects.map((p) => p.image).filter(Boolean));
-      const allFiles = await db.query('SELECT id, bucket, storage_key FROM files WHERE username = $1 AND kind = $2', [me.username, 'project_image']);
-      let activeCount = 0;
-      for (const f of allFiles.rows) {
-        const pubUrl = storage.getPublicUrl(f.storage_key);
-        if (activeUrls.has(pubUrl) || activeUrls.has(f.storage_key)) {
-          activeCount++;
-        } else {
-          storage.deleteObject(f.bucket, f.storage_key).catch(() => {});
-          await db.query('DELETE FROM files WHERE id = $1', [f.id]);
-        }
-      }
-      if (activeCount >= 6 && !b.replaceKey) {
-        throw fail(400, 'Maximum of 6 project images reached. Please remove an existing image first.');
-      }
+      await pruneAndCheckProjectImages(me.username, b.replaceKey);
     }
 
     const cfg = storage.getS3Config();
@@ -1192,23 +1277,7 @@ async function api(req, res, url) {
     await checkUserStorageQuota(me.username, kind, sizeBytes, b.replaceKey);
 
     if (kind === 'project_image') {
-      const uRes = await db.query('SELECT projects FROM users WHERE username = $1', [me.username]);
-      const currentProjects = (uRes.rows[0]?.projects || []);
-      const activeUrls = new Set(currentProjects.map((p) => p.image).filter(Boolean));
-      const allFiles = await db.query('SELECT id, bucket, storage_key FROM files WHERE username = $1 AND kind = $2', [me.username, 'project_image']);
-      let activeCount = 0;
-      for (const f of allFiles.rows) {
-        const pubUrl = storage.getPublicUrl(f.storage_key);
-        if (activeUrls.has(pubUrl) || activeUrls.has(f.storage_key)) {
-          activeCount++;
-        } else {
-          storage.deleteObject(f.bucket, f.storage_key).catch(() => {});
-          await db.query('DELETE FROM files WHERE id = $1', [f.id]);
-        }
-      }
-      if (activeCount >= 6 && !b.replaceKey) {
-        throw fail(400, 'Maximum of 6 project images reached. Please remove an existing image first.');
-      }
+      await pruneAndCheckProjectImages(me.username, b.replaceKey);
     }
 
     const cfg = storage.getS3Config();
@@ -1240,7 +1309,7 @@ async function api(req, res, url) {
 
     await db.query('UPDATE users SET updated = $1 WHERE username = $2', [now, me.username]);
 
-    const urlOut = kind === 'resume' ? null : storage.getPublicUrl(storageKey);
+    const urlOut = kind === 'resume' ? null : `/api/files/public/${storageKey}`;
     return send(res, 200, {
       ok: true,
       file: {
@@ -1350,7 +1419,7 @@ async function api(req, res, url) {
 
     await db.query('UPDATE users SET updated = $1 WHERE username = $2', [now, me.username]);
 
-    const urlOut = kind === 'resume' ? null : storage.getPublicUrl(storageKey);
+    const urlOut = kind === 'resume' ? null : `/api/files/public/${storageKey}`;
     return send(res, 200, {
       ok: true,
       file: {
@@ -1367,14 +1436,20 @@ async function api(req, res, url) {
     const b = await readBody(req);
     const storageKey = str(b.storageKey, 500);
 
-    const fRes = await db.query('SELECT * FROM files WHERE username = $1 AND storage_key = $2', [me.username, storageKey]);
+    let fRes;
+    if (storageKey === `users/${me.username}/avatar/`) {
+      fRes = await db.query("SELECT * FROM files WHERE username = $1 AND kind = 'avatar'", [me.username]);
+    } else {
+      fRes = await db.query('SELECT * FROM files WHERE username = $1 AND storage_key = $2', [me.username, storageKey]);
+    }
     if (fRes.rows.length === 0) {
       throw fail(404, 'File not found or does not belong to you');
     }
 
-    const file = fRes.rows[0];
-    await storage.deleteObject(file.bucket, file.storage_key);
-    await db.query('DELETE FROM files WHERE id = $1', [file.id]);
+    for (const file of fRes.rows) {
+      await storage.deleteObject(file.bucket, file.storage_key);
+      await db.query('DELETE FROM files WHERE id = $1', [file.id]);
+    }
     await db.query('UPDATE users SET updated = $1 WHERE username = $2', [Date.now(), me.username]);
 
     return send(res, 200, { ok: true });

@@ -167,7 +167,37 @@ const io = new IntersectionObserver((es) => es.forEach((e) => { if (e.isIntersec
 const observe = (root) => $$('.rv', root).forEach((el) => io.observe(el));
 
 /* ---------- views ---------- */
-const avatarUrl = (s) => `/api/avatar/${s.username}?v=${s.v}`;
+const avatarUrl = (s) => `/api/avatar/${encodeURIComponent(s.username)}?v=${encodeURIComponent(s.v || 0)}&m=2`;
+
+function makeAvatarNode(s, { isProfile = false, alt = '', lazy = false, src = null } = {}) {
+  const letter = ((s.name || '?')[0] || '?').toUpperCase();
+  const makeFallback = () => isProfile
+    ? h('div', { class: 'p-avatar ph', 'aria-hidden': 'true' }, letter)
+    : h('div', { class: 'initial' }, letter);
+  if (!src && !s.hasAvatar) return makeFallback();
+  const img = h('img', {
+    class: isProfile ? 'p-avatar' : 'blobimg',
+    src: src || avatarUrl(s),
+    alt,
+    loading: lazy ? 'lazy' : null,
+    onerror: () => img.replaceWith(makeFallback()),
+  });
+  return img;
+}
+
+function makeStudentTile(s, i, { lazy = false } = {}) {
+  const tile = h('a', { class: 'tile rv in', href: `#/u/${s.username}`, style: `--d:${(i % 6) * 70}ms`, 'aria-label': s.name },
+    h('div', { class: 'top' }, h('span', {}, pad(s.n || (i + 1))), h('span', {}, s.role || 'Student')),
+    h('div', { class: 'face' }, makeAvatarNode(s, { isProfile: false, alt: '', lazy })),
+    h('div', {}, h('h3', {}, s.name), h('p', {}, s.tagline || ' ')),
+    h('span', { class: 'peek' }, 'VIEW ↗'));
+  tile.addEventListener('pointermove', (e) => {
+    const r = tile.getBoundingClientRect();
+    tile.style.setProperty('--px', (e.clientX - r.left + 14) + 'px');
+    tile.style.setProperty('--py', (e.clientY - r.top + 14) + 'px');
+  });
+  return tile;
+}
 
 function homeView() {
   const joined = count, open = Math.max(0, MAX - joined);
@@ -235,19 +265,7 @@ function homeView() {
   if (MAX <= 60) {
     // Mode 1: Small class (<= 60 students) - ORIGINAL GRID LOOK
     // Every joined student first, then one separate numbered "open spot" tile for each remaining spot (joined+1 to MAX)
-    const tiles = students.map((s, i) => {
-      const tile = h('a', { class: 'tile rv in', href: `#/u/${s.username}`, style: `--d:${(i % 6) * 70}ms`, 'aria-label': s.name },
-        h('div', { class: 'top' }, h('span', {}, pad(s.n || (i + 1))), h('span', {}, s.role || 'Student')),
-        h('div', { class: 'face' }, s.hasAvatar ? h('img', { class: 'blobimg', src: avatarUrl(s), alt: '', loading: 'lazy' }) : h('div', { class: 'initial' }, (s.name || '?')[0].toUpperCase())),
-        h('div', {}, h('h3', {}, s.name), h('p', {}, s.tagline || ' ')),
-        h('span', { class: 'peek' }, 'VIEW ↗'));
-      tile.addEventListener('pointermove', (e) => {
-        const r = tile.getBoundingClientRect();
-        tile.style.setProperty('--px', (e.clientX - r.left + 14) + 'px');
-        tile.style.setProperty('--py', (e.clientY - r.top + 14) + 'px');
-      });
-      return tile;
-    });
+    const tiles = students.map((s, i) => makeStudentTile(s, i, { lazy: false }));
 
     for (let i = joined; i < MAX; i++) {
       tiles.push(h('a', { class: 'tile open rv in', href: me ? '#/me' : '#/signup', style: `--d:${(i % 6) * 70}ms`, 'aria-label': 'Open spot' },
@@ -272,19 +290,7 @@ function homeView() {
     let currentQ = '';
 
     const renderTiles = (list, isFiltered = false) => {
-      const tiles = list.map((s, i) => {
-        const tile = h('a', { class: 'tile rv in', href: `#/u/${s.username}`, style: `--d:${(i % 6) * 70}ms`, 'aria-label': s.name },
-          h('div', { class: 'top' }, h('span', {}, pad(s.n || (i + 1))), h('span', {}, s.role || 'Student')),
-          h('div', { class: 'face' }, s.hasAvatar ? h('img', { class: 'blobimg', src: avatarUrl(s), alt: '', loading: 'lazy' }) : h('div', { class: 'initial' }, (s.name || '?')[0].toUpperCase())),
-          h('div', {}, h('h3', {}, s.name), h('p', {}, s.tagline || ' ')),
-          h('span', { class: 'peek' }, 'VIEW ↗'));
-        tile.addEventListener('pointermove', (e) => {
-          const r = tile.getBoundingClientRect();
-          tile.style.setProperty('--px', (e.clientX - r.left + 14) + 'px');
-          tile.style.setProperty('--py', (e.clientY - r.top + 14) + 'px');
-        });
-        return tile;
-      });
+      const tiles = list.map((s, i) => makeStudentTile(s, i, { lazy: true }));
 
       if (!isFiltered && open > 0) {
         tiles.push(h('a', { class: 'tile open rv in', href: me ? '#/me' : '#/signup', 'aria-label': `${open} spots left` },
@@ -412,7 +418,7 @@ async function profileView(username) {
   catch { return notFound(); }
   const s = data.student, own = me && me.username === s.username;
   const name = split(h('h1', { class: 'p-name' }), s.name, 100);
-  const avatar = s.hasAvatar ? h('img', { class: 'p-avatar', src: avatarUrl(s), alt: s.name }) : h('div', { class: 'p-avatar ph', 'aria-hidden': 'true' }, s.name[0].toUpperCase());
+  const avatar = makeAvatarNode(s, { isProfile: true, alt: s.name });
   const L = s.links, linkDefs = [['GitHub', L.github], ['LinkedIn', L.linkedin], ['Instagram', L.instagram], ['Website', L.website]].filter((x) => x[1]);
   const links = linkDefs.map(([t, u]) => h('a', { class: 'btn ghost mag', href: safeUrl(u), target: '_blank', rel: 'noopener noreferrer' }, h('span', {}, t), h('span', {}, '↗')));
   if (L.email) links.push(h('a', { class: 'btn mag', href: 'mailto:' + L.email }, h('span', {}, 'Say hi'), h('span', {}, '✉')));
@@ -866,7 +872,7 @@ async function editView() {
   const file = h('input', { type: 'file', accept: 'image/*', hidden: true });
   const renderAvatar = () => {
     prev.replaceChildren(
-      (st.avatar || p.hasAvatar) ? h('img', { class: 'p-avatar', src: st.avatar || avatarUrl(p), alt: '' }) : h('div', { class: 'p-avatar ph' }, (st.name || '?')[0].toUpperCase()),
+      (st.avatar || p.hasAvatar) ? makeAvatarNode({ ...p, name: st.name }, { isProfile: true, alt: '', src: st.avatar || avatarUrl(p) }) : h('div', { class: 'p-avatar ph' }, (st.name || '?')[0].toUpperCase()),
       h('div', { class: 'links', style: 'margin:0' },
         h('button', { class: 'btn ghost', type: 'button', onclick: () => file.click() }, h('span', {}, 'Upload photo')),
         (st.avatar || p.hasAvatar) && h('button', { class: 'btn ghost', type: 'button', onclick: async () => {

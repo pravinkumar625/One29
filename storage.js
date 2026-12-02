@@ -125,6 +125,22 @@ async function getPresignedDownloadUrl(bucket, key, expiresIn = 300) {
   return await getSignedUrl(client, command, { expiresIn });
 }
 
+async function bodyToBuffer(body) {
+  if (!body) return Buffer.alloc(0);
+  if (Buffer.isBuffer(body)) return body;
+  if (typeof body.transformToByteArray === 'function') {
+    const bytes = await body.transformToByteArray();
+    return Buffer.from(bytes);
+  }
+  const chunks = [];
+  if (typeof body[Symbol.asyncIterator] === 'function') {
+    for await (const chunk of body) {
+      chunks.push(chunk);
+    }
+  }
+  return Buffer.concat(chunks);
+}
+
 async function getObjectHeaderBytes(bucket, key, numBytes = 64) {
   const client = getS3Client();
   if (!client) throw new Error('Object storage client is not configured');
@@ -140,20 +156,26 @@ async function getObjectHeaderBytes(bucket, key, numBytes = 64) {
   });
 
   const res = await withRetry(() => client.send(command));
-  if (Buffer.isBuffer(res.Body)) {
-    return res.Body.slice(0, numBytes);
-  }
-  if (typeof res.Body?.transformToByteArray === 'function') {
-    const bytes = await res.Body.transformToByteArray();
-    return Buffer.from(bytes).slice(0, numBytes);
-  }
-  const chunks = [];
-  if (res.Body && typeof res.Body[Symbol.asyncIterator] === 'function') {
-    for await (const chunk of res.Body) {
-      chunks.push(chunk);
-    }
-  }
-  return Buffer.concat(chunks).slice(0, numBytes);
+  return (await bodyToBuffer(res.Body)).slice(0, numBytes);
+}
+
+async function getObject(bucket, key) {
+  const client = getS3Client();
+  if (!client) throw new Error('Object storage client is not configured');
+
+  const command = new GetObjectCommand({
+    Bucket: bucket,
+    Key: key,
+  });
+
+  const res = await withRetry(() => client.send(command));
+  const buffer = await bodyToBuffer(res.Body);
+  return {
+    buffer,
+    contentType: res.ContentType || 'application/octet-stream',
+    contentLength: res.ContentLength !== undefined ? res.ContentLength : buffer.length,
+    etag: res.ETag || '',
+  };
 }
 
 async function headObject(bucket, key) {
@@ -233,6 +255,7 @@ module.exports = {
   getPresignedUploadUrl,
   getPresignedDownloadUrl,
   getObjectHeaderBytes,
+  getObject,
   uploadObject,
   headObject,
   deleteObject,
